@@ -1,5 +1,5 @@
-python-telegram-bot==20.7
-supabase==2.3.4
+python-telegram-bot==21.3
+supabase==2.4.3
 groq==0.4.2
 python-dotenv==1.0.1
 pytz==2024.1
