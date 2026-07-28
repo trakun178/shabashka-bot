@@ -11,6 +11,8 @@ from telegram.ext import (
 )
 from supabase import create_client
 from pytz import timezone as pytz_timezone
+from flask import Flask, request, Response
+import threading
 
 # Импорт наших модулей
 from knowledge import learn_channel_knowledge, get_channel_knowledge
@@ -27,9 +29,10 @@ GROQ_API_KEY = os.getenv('GROQ_API_KEY') or ''
 SOURCE_CHAT_ID = int(os.getenv('SOURCE_CHAT_ID') or '0')
 TARGET_CHANNEL_ID = int(os.getenv('TARGET_CHANNEL_ID') or '0')
 ADMIN_USER_ID = int(os.getenv('ADMIN_USER_ID') or '0')
+PORT = int(os.getenv('PORT', 8080))  # Порт для Flask
 
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
-    raise ValueError("❌ Не все переменные окружения установлены! Проверьте .env")
+    raise ValueError(" Не все переменные окружения установлены! Проверьте .env")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -43,6 +46,9 @@ ADMIN_KEYWORDS = [
 
 DELAY_SECONDS = 7
 WORK_LOCK_HOURS = 24
+
+# Глобальная переменная для приложения
+app_instance = None
 
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
@@ -213,7 +219,7 @@ async def cleanup_expired_queue():
             .lt('expires_at', now.isoformat())\
             .execute()
     except Exception as e:
-        print(f"❌ Ошибка очистки очереди: {e}")
+        print(f" Ошибка очистки очереди: {e}")
 
 
 # === ОБРАБОТЧИКИ СООБЩЕНИЙ ===
@@ -307,7 +313,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Категория: <code>{category}</code>\n"
                 f"Причина ИИ: <i>{reason}</i>\n"
                 f"Пользователь: @{username or user_id}\n"
-                f"{'🌙 Ночное время' if night_mode else ''}"
+                f"{' Ночное время' if night_mode else ''}"
             ),
             reply_to_message_id=forwarded.message_id,
             reply_markup=reply_markup,
@@ -344,7 +350,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
             print("❌ Админ отклонил и удалил")
         except Exception as e:
-            await query.edit_message_text(f"⚠️ Не удалось удалить: {e}")
+            await query.edit_message_text(f"️ Не удалось удалить: {e}")
             
     elif action == 'work':
         _, user_id_str, chat_id_str, msg_id_str = parts
@@ -535,46 +541,89 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # === ЗАПУСК ===
 
-async def post_init(application: Application):
-    print("🚀 Бот запущен. Запускаю автоматическое изучение канала...")
+async def post_init(application):
+    print(" Бот запущен. Запускаю автоматическое изучение канала...")
     await learn_channel_knowledge(application.bot, SOURCE_CHAT_ID)
     print("✅ База знаний сформирована!")
 
 
-async def cleanup_job(context: ContextTypes.DEFAULT_TYPE):
+async def cleanup_job(context):
     await cleanup_expired_queue()
 
 
+def run_flask():
+    """Запускает Flask сервер для webhook"""
+    flask_app = Flask(__name__)
+    
+    @flask_app.route('/webhook', methods=['POST'])
+    def webhook():
+        """Получает обновления от Telegram"""
+        update_data = request.get_json()
+        update = Update.de_json(update_data, app_instance.bot)
+        
+        # Запускаем обработку в фоне
+        asyncio.run_coroutine_threadsafe(
+            app_instance.process_update(update),
+            app_instance.updater.loop
+        )
+        
+        return Response(status=200)
+    
+    @flask_app.route('/health', methods=['GET'])
+    def health():
+        """Health check для Render"""
+        return "OK", 200
+    
+    print(f"🌐 Flask запущен на порту {PORT}")
+    flask_app.run(host='0.0.0.0', port=PORT)
+
+
 def main():
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    global app_instance
     
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("learn", learn_command))
-    app.add_handler(CommandHandler("stats", stats_command))
-    app.add_handler(CommandHandler("queue", queue_command))
+    # Создаём приложение
+    app_instance = Application.builder().token(BOT_TOKEN).build()
     
-    # Исправлено: добавлен префикс r для raw string
-    app.add_handler(CallbackQueryHandler(admin_review_callback, pattern=r"^(approve|reject|work)_\d+(_\d+_\d+)?$"))
+    # Добавляем обработчики
+    app_instance.add_handler(CommandHandler("start", start_command))
+    app_instance.add_handler(CommandHandler("learn", learn_command))
+    app_instance.add_handler(CommandHandler("stats", stats_command))
+    app_instance.add_handler(CommandHandler("queue", queue_command))
     
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
+    app_instance.add_handler(CallbackQueryHandler(admin_review_callback, pattern=r"^(approve|reject|work)_\d+(_\d+_\d+)?$"))
     
-    # Исправлено: используем чистое UTC время без аргумента tz
-    # 07:07 МСК = 04:07 UTC
-    # 23:46 МСК = 20:46 UTC
-    app.job_queue.run_daily(
+    app_instance.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
+    app_instance.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
+    
+    # Добавляем job queue для расписания
+    app_instance.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
         time=time(hour=4, minute=7)
     )
-    app.job_queue.run_daily(
+    app_instance.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
         time=time(hour=20, minute=46)
     )
     
-    app.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
+    app_instance.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
+    
+    # Запускаем post_init
+    asyncio.get_event_loop().run_until_complete(post_init(app_instance))
     
     print("✅ Бот готов к работе. Слушаю группу и канал...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    
+    # Запускаем Flask в отдельном потоке
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+    
+    # Запускаем бота (он будет ждать webhook)
+    print(f"🔗 Webhook URL: https://shabashka-bot.onrender.com/webhook")
+    print(" Ожидаю обновления от Telegram...")
+    
+    # Keep the script running
+    import time
+    while True:
+        time.sleep(1)
 
 
 if __name__ == '__main__':
