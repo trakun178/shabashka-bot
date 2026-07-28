@@ -1,5 +1,6 @@
 import os
 import asyncio
+from datetime import datetime, timedelta
 from supabase import create_client
 from groq import Groq
 
@@ -32,7 +33,9 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
         print(f"Не удалось получить закреп: {e}")
 
     # 3. Берём историю сообщений за последние 3 дня из нашей БД
-    three_days_ago = "now() - interval '3 days'"
+    # ИСПРАВЛЕНИЕ: используем правильный формат даты для Supabase (UTC)
+    three_days_ago = (datetime.utcnow() - timedelta(days=3)).isoformat() + "Z"
+    
     history = supabase.table("message_history") \
         .select("text") \
         .eq("chat_id", chat_id) \
