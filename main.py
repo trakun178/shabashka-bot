@@ -2,8 +2,7 @@ import os
 import re
 import json
 import asyncio
-import time as time_module  # Исправлено: переименовали модуль time
-from datetime import datetime, date, timedelta, time as dt_time  # Исправлено: переименовали time из datetime
+from datetime import datetime, date, timedelta, time as dt_time
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -12,8 +11,6 @@ from telegram.ext import (
 )
 from supabase import create_client
 from pytz import timezone as pytz_timezone
-from flask import Flask, request, Response
-import threading
 
 # Импорт наших модулей
 from knowledge import learn_channel_knowledge, get_channel_knowledge
@@ -30,7 +27,8 @@ GROQ_API_KEY = os.getenv('GROQ_API_KEY') or ''
 SOURCE_CHAT_ID = int(os.getenv('SOURCE_CHAT_ID') or '0')
 TARGET_CHANNEL_ID = int(os.getenv('TARGET_CHANNEL_ID') or '0')
 ADMIN_USER_ID = int(os.getenv('ADMIN_USER_ID') or '0')
-PORT = int(os.getenv('PORT', 8080))  # Порт для Flask
+PORT = int(os.getenv('PORT', 8080))  # Порт для webhook
+URL = os.getenv('RENDER_EXTERNAL_URL', 'https://shabashka-bot.onrender.com')
 
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
     raise ValueError("❌ Не все переменные окружения установлены! Проверьте .env")
@@ -47,9 +45,6 @@ ADMIN_KEYWORDS = [
 
 DELAY_SECONDS = 7
 WORK_LOCK_HOURS = 24
-
-# Глобальная переменная для приложения
-app_instance = None
 
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
@@ -488,7 +483,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .execute()
         
         if not result.data:
-            await update.message.reply_text("📭 Нет активных объявлений в работе.")
+            await update.message.reply_text(" Нет активных объявлений в работе.")
             return
         
         text = "🛠 <b>Объявления, взятые в работу:</b>\n\n"
@@ -530,7 +525,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         queue_count = getattr(in_progress, 'count', 0) or 0
         
         await update.message.reply_text(
-            f"📊 <b>Статистика:</b>\n\n"
+            f" <b>Статистика:</b>\n\n"
             f"Всего постов: {total_count}\n"
             f"Сегодня: {today_count}\n"
             f"Взято в работу: {queue_count}",
@@ -552,78 +547,43 @@ async def cleanup_job(context):
     await cleanup_expired_queue()
 
 
-def run_flask():
-    """Запускает Flask сервер для webhook"""
-    flask_app = Flask(__name__)
-    
-    @flask_app.route('/webhook', methods=['POST'])
-    def webhook():
-        """Получает обновления от Telegram"""
-        update_data = request.get_json()
-        update = Update.de_json(update_data, app_instance.bot)
-        
-        # Запускаем обработку в фоне
-        asyncio.run_coroutine_threadsafe(
-            app_instance.process_update(update),
-            app_instance.updater.loop
-        )
-        
-        return Response(status=200)
-    
-    @flask_app.route('/health', methods=['GET'])
-    def health():
-        """Health check для Render"""
-        return "OK", 200
-    
-    print(f"🌐 Flask запущен на порту {PORT}")
-    flask_app.run(host='0.0.0.0', port=PORT)
-
-
 def main():
-    global app_instance
-    
     # Создаём приложение
-    app_instance = Application.builder().token(BOT_TOKEN).build()
+    application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     
     # Добавляем обработчики
-    app_instance.add_handler(CommandHandler("start", start_command))
-    app_instance.add_handler(CommandHandler("learn", learn_command))
-    app_instance.add_handler(CommandHandler("stats", stats_command))
-    app_instance.add_handler(CommandHandler("queue", queue_command))
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("learn", learn_command))
+    application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("queue", queue_command))
     
-    app_instance.add_handler(CallbackQueryHandler(admin_review_callback, pattern=r"^(approve|reject|work)_\d+(_\d+_\d+)?$"))
+    application.add_handler(CallbackQueryHandler(admin_review_callback, pattern=r"^(approve|reject|work)_\d+(_\d+_\d+)?$"))
     
-    app_instance.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
-    app_instance.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
+    application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
+    application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
     
-    # Добавляем job queue для расписания (ИСПОЛЬЗУЕМ dt_time)
-    app_instance.job_queue.run_daily(
+    # Добавляем job queue для расписания
+    application.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
         time=dt_time(hour=4, minute=7)
     )
-    app_instance.job_queue.run_daily(
+    application.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
         time=dt_time(hour=20, minute=46)
     )
     
-    app_instance.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
+    application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
     
-    # Запускаем post_init
-    asyncio.get_event_loop().run_until_complete(post_init(app_instance))
+    print("✅ Бот готов к работе. Запускаю webhook...")
     
-    print("✅ Бот готов к работе. Слушаю группу и канал...")
-    
-    # Запускаем Flask в отдельном потоке
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
-    
-    # Запускаем бота (он будет ждать webhook)
-    print(f"🔗 Webhook URL: https://shabashka-bot.onrender.com/webhook")
-    print("⏳ Ожидаю обновления от Telegram...")
-    
-    # Бесконечный цикл, чтобы скрипт не завершался (ИСПОЛЬЗУЕМ time_module)
-    while True:
-        time_module.sleep(1)
+    # Запускаем webhook сервер
+    # Render автоматически устанавливает переменную PORT
+    application.run_webhook(
+        listen="0.0.0.0",
+        port=PORT,
+        url_path=BOT_TOKEN,  # Секретный путь для безопасности
+        webhook_url=f"{URL}/{BOT_TOKEN}"
+    )
 
 
 if __name__ == '__main__':
