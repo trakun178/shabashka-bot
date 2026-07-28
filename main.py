@@ -2,7 +2,7 @@ import os
 import re
 import json
 import asyncio
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, time
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -293,7 +293,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton("❌ Отклонить", callback_data=f"reject_{message.chat_id}_{message.message_id}")
             ],
             [
-                InlineKeyboardButton(" Беру в работу", callback_data=f"work_{user_id}_{message.chat_id}_{message.message_id}")
+                InlineKeyboardButton("🛠 Беру в работу", callback_data=f"work_{user_id}_{message.chat_id}_{message.message_id}")
             ]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
@@ -313,7 +313,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
-        print("️ Отправлено админу на проверку")
+        print("⚠️ Отправлено админу на проверку")
 
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -344,7 +344,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
             print("❌ Админ отклонил и удалил")
         except Exception as e:
-            await query.edit_message_text(f"️ Не удалось удалить: {e}")
+            await query.edit_message_text(f"⚠️ Не удалось удалить: {e}")
             
     elif action == 'work':
         _, user_id_str, chat_id_str, msg_id_str = parts
@@ -481,7 +481,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .execute()
         
         if not result.data:
-            await update.message.reply_text(" Нет активных объявлений в работе.")
+            await update.message.reply_text("📭 Нет активных объявлений в работе.")
             return
         
         text = "🛠 <b>Объявления, взятые в работу:</b>\n\n"
@@ -530,7 +530,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML"
         )
     except Exception as e:
-        await update.message.reply_text(f" Ошибка: {e}")
+        await update.message.reply_text(f"❌ Ошибка: {e}")
 
 
 # === ЗАПУСК ===
@@ -553,22 +553,22 @@ def main():
     app.add_handler(CommandHandler("stats", stats_command))
     app.add_handler(CommandHandler("queue", queue_command))
     
-    # ИСПРАВЛЕНО: добавлена r перед строкой (raw string)
+    # Исправлено: добавлен префикс r для raw string
     app.add_handler(CallbackQueryHandler(admin_review_callback, pattern=r"^(approve|reject|work)_\d+(_\d+_\d+)?$"))
     
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
     
-    moscow_tz = pytz_timezone("Europe/Moscow")
+    # Исправлено: используем чистое UTC время без аргумента tz
+    # 07:07 МСК = 04:07 UTC
+    # 23:46 МСК = 20:46 UTC
     app.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
-        time=datetime.strptime("04:07", "%H:%M").time(),
-        tz=moscow_tz
+        time=time(hour=4, minute=7)
     )
     app.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
-        time=datetime.strptime("20:46", "%H:%M").time(),
-        tz=moscow_tz
+        time=time(hour=20, minute=46)
     )
     
     app.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
