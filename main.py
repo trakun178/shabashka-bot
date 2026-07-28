@@ -2,7 +2,8 @@ import os
 import re
 import json
 import asyncio
-from datetime import datetime, date, timedelta, time
+import time as time_module  # Исправлено: переименовали модуль time
+from datetime import datetime, date, timedelta, time as dt_time  # Исправлено: переименовали time из datetime
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -32,7 +33,7 @@ ADMIN_USER_ID = int(os.getenv('ADMIN_USER_ID') or '0')
 PORT = int(os.getenv('PORT', 8080))  # Порт для Flask
 
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
-    raise ValueError(" Не все переменные окружения установлены! Проверьте .env")
+    raise ValueError("❌ Не все переменные окружения установлены! Проверьте .env")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -219,7 +220,7 @@ async def cleanup_expired_queue():
             .lt('expires_at', now.isoformat())\
             .execute()
     except Exception as e:
-        print(f" Ошибка очистки очереди: {e}")
+        print(f"❌ Ошибка очистки очереди: {e}")
 
 
 # === ОБРАБОТЧИКИ СООБЩЕНИЙ ===
@@ -313,7 +314,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Категория: <code>{category}</code>\n"
                 f"Причина ИИ: <i>{reason}</i>\n"
                 f"Пользователь: @{username or user_id}\n"
-                f"{' Ночное время' if night_mode else ''}"
+                f"{'🌙 Ночное время' if night_mode else ''}"
             ),
             reply_to_message_id=forwarded.message_id,
             reply_markup=reply_markup,
@@ -350,7 +351,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
             print("❌ Админ отклонил и удалил")
         except Exception as e:
-            await query.edit_message_text(f"️ Не удалось удалить: {e}")
+            await query.edit_message_text(f"⚠️ Не удалось удалить: {e}")
             
     elif action == 'work':
         _, user_id_str, chat_id_str, msg_id_str = parts
@@ -542,7 +543,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # === ЗАПУСК ===
 
 async def post_init(application):
-    print(" Бот запущен. Запускаю автоматическое изучение канала...")
+    print("🚀 Бот запущен. Запускаю автоматическое изучение канала...")
     await learn_channel_knowledge(application.bot, SOURCE_CHAT_ID)
     print("✅ База знаний сформирована!")
 
@@ -595,14 +596,14 @@ def main():
     app_instance.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
     app_instance.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
     
-    # Добавляем job queue для расписания
+    # Добавляем job queue для расписания (ИСПОЛЬЗУЕМ dt_time)
     app_instance.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
-        time=time(hour=4, minute=7)
+        time=dt_time(hour=4, minute=7)
     )
     app_instance.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
-        time=time(hour=20, minute=46)
+        time=dt_time(hour=20, minute=46)
     )
     
     app_instance.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
@@ -618,12 +619,11 @@ def main():
     
     # Запускаем бота (он будет ждать webhook)
     print(f"🔗 Webhook URL: https://shabashka-bot.onrender.com/webhook")
-    print(" Ожидаю обновления от Telegram...")
+    print("⏳ Ожидаю обновления от Telegram...")
     
-    # Keep the script running
-    import time
+    # Бесконечный цикл, чтобы скрипт не завершался (ИСПОЛЬЗУЕМ time_module)
     while True:
-        time.sleep(1)
+        time_module.sleep(1)
 
 
 if __name__ == '__main__':
