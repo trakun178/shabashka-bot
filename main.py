@@ -43,7 +43,7 @@ ADMIN_KEYWORDS = [
     'мут', 'тишина', 'ограничение', 'удалено'
 ]
 
-DELAY_SECONDS = 7
+DELAY_SECONDS = 0  # Отключаем задержку для теста
 WORK_LOCK_HOURS = 24
 
 
