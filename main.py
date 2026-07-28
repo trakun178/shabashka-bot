@@ -41,14 +41,13 @@ ADMIN_KEYWORDS = [
     'мут', 'тишина', 'ограничение', 'удалено'
 ]
 
-DELAY_SECONDS = 7  # Задержка, чтобы другой бот успел удалить спам первым
-WORK_LOCK_HOURS = 24  # На сколько часов блокируем пользователя после "беру в работу"
+DELAY_SECONDS = 7
+WORK_LOCK_HOURS = 24
 
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
 
 async def is_service_message(message) -> bool:
-    """Проверка служебных сообщений"""
     try:
         if any([
             getattr(message, 'new_chat_members', None),
@@ -79,7 +78,6 @@ async def is_service_message(message) -> bool:
 
 
 def get_message_content(message) -> tuple:
-    """Извлекаем контент из сообщения"""
     text = message.text or message.caption or ""
     if message.photo:
         return (text, 'photo', message.photo[-1].file_id)
@@ -109,7 +107,6 @@ async def extract_phone(text: str) -> str:
 
 
 async def check_duplicate_today(user_id: int, username: str, phone: str, text: str, file_id: str = None) -> tuple:
-    """Проверка дублей ТОЛЬКО ЗА СЕГОДНЯШНИЙ ДЕНЬ"""
     today = date.today()
     today_start = datetime.combine(today, datetime.min.time())
     now = datetime.now()
@@ -158,7 +155,6 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
 
 
 async def check_banned(text: str) -> tuple:
-    """Проверка запрещённого контента"""
     if not text:
         return (True, "OK")
     try:
@@ -172,10 +168,6 @@ async def check_banned(text: str) -> tuple:
 
 
 async def is_user_in_work(user_id: int) -> dict | None:
-    """
-    Проверяет, взял ли админ пользователя "в работу".
-    Возвращает запись, если активна (не истекла). Иначе None.
-    """
     try:
         now = datetime.now()
         result = supabase.table('moderation_queue').select('*')\
@@ -196,7 +188,6 @@ async def is_user_in_work(user_id: int) -> dict | None:
 async def add_to_moderation_queue(user_id: int, username: str, admin_id: int, 
                                    chat_id: int, message_id: int, 
                                    category: str, reason: str):
-    """Добавляет пользователя в очередь ручной обработки"""
     try:
         expires_at = datetime.now() + timedelta(hours=WORK_LOCK_HOURS)
         supabase.table('moderation_queue').insert({
@@ -215,7 +206,6 @@ async def add_to_moderation_queue(user_id: int, username: str, admin_id: int,
 
 
 async def cleanup_expired_queue():
-    """Помечает устаревшие записи как expired"""
     try:
         now = datetime.now()
         supabase.table('moderation_queue').update({'status': 'expired'})\
@@ -229,7 +219,6 @@ async def cleanup_expired_queue():
 # === ОБРАБОТЧИКИ СООБЩЕНИЙ ===
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка сообщений из ГРУППЫ"""
     message = update.message
     if not message or message.chat_id != SOURCE_CHAT_ID:
         return
@@ -241,10 +230,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         return
     
-    # 1. ЗАДЕРЖКА: даём время другому боту-модератору
     await asyncio.sleep(DELAY_SECONDS)
     
-    # 2. ПРОВЕРКА: удалили ли сообщение за это время
     try:
         await context.bot.get_message(chat_id=message.chat_id, message_id=message.message_id)
     except Exception:
@@ -258,19 +245,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text and not file_id:
         return
     
-    # 3. ПРОВЕРКА: не взял ли админ этого пользователя "в работу"
     active_work = await is_user_in_work(user_id)
     if active_work:
         print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
         return
     
-    # 4. ИИ КЛАССИФИКАЦИЯ
     classification = await classify_message(text, message.chat_id)
     category = classification['category']
     reason = classification['reason']
     print(f"🤖 ИИ: {category} | {reason}")
     
-    # 5. ПРОВЕРКИ (запрещённый контент и дубли)
     ok, ban_reason = await check_banned(text)
     if not ok:
         print(f"❌ {ban_reason}")
@@ -282,14 +266,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"❌ {dup_reason}")
         return
     
-    # 6. МАРШРУТИЗАЦИЯ
     night_mode = not is_working_hours()
     
     if category in ['SERVICE', 'SEARCH']:
-        # ПЕРЕСЫЛАЕМ в канал (сохраняется автор, без изменений текста)
         try:
             forwarded = await message.forward(chat_id=TARGET_CHANNEL_ID)
-            # Сохраняем в БД для статистики
             supabase.table('published_posts').insert({
                 'message_id': forwarded.message_id,
                 'chat_id': message.chat_id,
@@ -306,19 +287,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"❌ Ошибка пересылки: {e}")
             
     else:
-        # COMMERCIAL или OTHER -> Отправляем админу на проверку
         keyboard = [
             [
                 InlineKeyboardButton("✅ Опубликовать", callback_data=f"approve_{message.chat_id}_{message.message_id}"),
                 InlineKeyboardButton("❌ Отклонить", callback_data=f"reject_{message.chat_id}_{message.message_id}")
             ],
             [
-                InlineKeyboardButton("🛠 Беру в работу", callback_data=f"work_{user_id}_{message.chat_id}_{message.message_id}")
+                InlineKeyboardButton(" Беру в работу", callback_data=f"work_{user_id}_{message.chat_id}_{message.message_id}")
             ]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        # Пересылаем оригинальное сообщение админу
         forwarded = await message.forward(chat_id=ADMIN_USER_ID)
         
         await context.bot.send_message(
@@ -334,11 +313,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
-        print("⚠️ Отправлено админу на проверку")
+        print("️ Отправлено админу на проверку")
 
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка кнопок от админа"""
     query = update.callback_query
     await query.answer()
     
@@ -351,7 +329,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         msg_id = int(msg_id_str)
         try:
             msg = await context.bot.get_message(chat_id=chat_id, message_id=msg_id)
-            # Пересылаем в канал
             await msg.forward(chat_id=TARGET_CHANNEL_ID)
             await query.edit_message_text("✅ <b>Одобрено и переслано в канал!</b>", parse_mode="HTML")
             print("✅ Админ одобрил и переслал")
@@ -367,17 +344,15 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
             print("❌ Админ отклонил и удалил")
         except Exception as e:
-            await query.edit_message_text(f"⚠️ Не удалось удалить: {e}")
+            await query.edit_message_text(f"️ Не удалось удалить: {e}")
             
     elif action == 'work':
-        # "Беру в работу"
         _, user_id_str, chat_id_str, msg_id_str = parts
         user_id = int(user_id_str)
         chat_id = int(chat_id_str)
         msg_id = int(msg_id_str)
         
         try:
-            # Получаем информацию о сообщении для записи
             try:
                 msg = await context.bot.get_message(chat_id=chat_id, message_id=msg_id)
                 username = msg.from_user.username if msg.from_user else None
@@ -386,7 +361,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 username = None
                 text = "[сообщение]"
             
-            # Добавляем в очередь ручной обработки
             await add_to_moderation_queue(
                 user_id=user_id,
                 username=username,
@@ -409,7 +383,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка постов, предложенных в КАНАЛ"""
     message = update.channel_post
     if not message or message.chat_id != TARGET_CHANNEL_ID:
         return
@@ -428,7 +401,6 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not text and not file_id:
         return
     
-    # Проверка: не взят ли в работу
     active_work = await is_user_in_work(user_id)
     if active_work:
         await message.delete()
@@ -481,7 +453,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Команда для админа: ИИ заново изучает канал"""
     if update.effective_user.id != ADMIN_USER_ID:
         return
     
@@ -497,7 +468,6 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Показывает список объявлений, взятых в работу"""
     if update.effective_user.id != ADMIN_USER_ID:
         return
     
@@ -511,7 +481,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .execute()
         
         if not result.data:
-            await update.message.reply_text("📭 Нет активных объявлений в работе.")
+            await update.message.reply_text(" Нет активных объявлений в работе.")
             return
         
         text = "🛠 <b>Объявления, взятые в работу:</b>\n\n"
@@ -543,7 +513,6 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .lte('published_at', now.isoformat())\
             .execute()
         
-        # Статистика по очереди ручной обработки
         in_progress = supabase.table('moderation_queue').select('id', count='exact')\
             .eq('status', 'in_progress')\
             .gt('expires_at', now.isoformat())\
@@ -561,42 +530,35 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML"
         )
     except Exception as e:
-        await update.message.reply_text(f"❌ Ошибка: {e}")
+        await update.message.reply_text(f" Ошибка: {e}")
 
 
 # === ЗАПУСК ===
 
 async def post_init(application: Application):
-    """Выполняется при старте бота"""
     print("🚀 Бот запущен. Запускаю автоматическое изучение канала...")
     await learn_channel_knowledge(application.bot, SOURCE_CHAT_ID)
     print("✅ База знаний сформирована!")
 
 
 async def cleanup_job(context: ContextTypes.DEFAULT_TYPE):
-    """Периодическая очистка устаревших записей"""
     await cleanup_expired_queue()
 
 
 def main():
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     
-    # Команды
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("learn", learn_command))
     app.add_handler(CommandHandler("stats", stats_command))
     app.add_handler(CommandHandler("queue", queue_command))
     
-    # Обработчик кнопок админа
-    app.add_handler(CallbackQueryHandler(admin_review_callback, pattern="^(approve|reject|work)_\d+(_\d+_\d+)?$"))
+    # ИСПРАВЛЕНО: добавлена r перед строкой (raw string)
+    app.add_handler(CallbackQueryHandler(admin_review_callback, pattern=r"^(approve|reject|work)_\d+(_\d+_\d+)?$"))
     
-    # Обработчик сообщений группы (все типы медиа)
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
-    
-    # Обработчик постов канала
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
     
-    # Планировщик уведомлений о начале/конце рабочего дня
     moscow_tz = pytz_timezone("Europe/Moscow")
     app.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
@@ -609,7 +571,6 @@ def main():
         tz=moscow_tz
     )
     
-    # Периодическая очистка устаревших записей (каждый час)
     app.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
     
     print("✅ Бот готов к работе. Слушаю группу и канал...")
