@@ -30,7 +30,7 @@ PORT = int(os.getenv('PORT', 8080))
 URL = os.getenv('RENDER_EXTERNAL_URL', 'https://shabashka-bot.onrender.com')
 
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
-    raise ValueError(" Не все переменные окружения установлены! Проверьте .env")
+    raise ValueError("❌ Не все переменные окружения установлены! Проверьте .env")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -44,7 +44,7 @@ ADMIN_KEYWORDS = [
 
 WORK_LOCK_HOURS = 24
 
-# Хранилище для группировки альбомов
+# Хранилище для группировки альбомов (фото)
 album_cache = {}
 
 
@@ -222,13 +222,31 @@ async def cleanup_expired_queue():
 # === ОБРАБОТЧИКИ СООБЩЕНИЙ ===
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка сообщений из ИСХОДНОГО чата (не из канала!)"""
+    """Обработка сообщений из группы ИЛИ личных сообщений каналу"""
     message = update.message
     if not message:
         return
     
-    # ✅ ИГНОРИРУЕМ сообщения из канала (чтобы не было круговорота)
-    if message.chat_id != SOURCE_CHAT_ID:
+    chat_id = message.chat_id
+    
+    # 1. Разрешаем сообщения ТОЛЬКО из исходной группы ИЛИ прямые сообщения каналу
+    if chat_id != SOURCE_CHAT_ID and chat_id != TARGET_CHANNEL_ID:
+        return
+    
+    # 2. ИГНОРИРУЕМ, если сообщение отправлено ОТ ИМЕНИ канала (пост канала в группе)
+    if message.sender_chat and message.sender_chat.id == TARGET_CHANNEL_ID:
+        print("🔄 Игнорируем сообщение, опубликованное от имени канала")
+        return
+        
+    # 3. ИГНОРИРУЕМ, если это пересылка ИЗ нашего канала (защита от круговорота)
+    if message.forward_from_chat and message.forward_from_chat.id == TARGET_CHANNEL_ID:
+        print("🔄 Игнорируем пересылку из канала (предотвращаем дубликат)")
+        return
+        
+    # 4. Если это группа, игнорируем ЛЮБЫЕ пересылки от других юзеров/каналов
+    if chat_id == SOURCE_CHAT_ID and (message.forward_from or message.forward_from_chat):
+        sender = message.forward_from.username if message.forward_from else message.forward_from_chat.title
+        print(f"🔄 Игнорируем пересылку в группе от: {sender}")
         return
     
     # Игнорируем служебные сообщения
@@ -246,11 +264,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text and not file_id:
         return
     
-    # ✅ ПРОВЕРКА НА АЛЬБОМ - ждём все фото из альбома
+    # 5. ПРОВЕРКА НА АЛЬБОМ (группировка нескольких фото)
     media_group_id = getattr(message, 'media_group_id', None)
     
     if media_group_id:
-        # Это часть альбома - ждём остальные фото
         if media_group_id not in album_cache:
             album_cache[media_group_id] = {
                 'messages': [],
@@ -259,14 +276,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         album_cache[media_group_id]['messages'].append(message)
         
-        # Если уже есть таймер - сбрасываем его
         if album_cache[media_group_id]['timer']:
             album_cache[media_group_id]['timer'].cancel()
         
-        # Создаём новый таймер на 2 секунды
         async def process_album():
-            await handle_album(message.chat_id, album_cache[media_group_id]['messages'], context)
-            del album_cache[media_group_id]
+            await handle_album(chat_id, album_cache[media_group_id]['messages'], context)
+            if media_group_id in album_cache:
+                del album_cache[media_group_id]
         
         album_cache[media_group_id]['timer'] = asyncio.create_task(asyncio.sleep(2))
         asyncio.create_task(process_album())
@@ -277,17 +293,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_album(chat_id, messages, context):
-    """Обработка альбома (несколько фото/видео)"""
+    """Обработка альбома (несколько фото/видео в одном сообщении)"""
     if not messages:
         return
     
-    # Берём первое сообщение как основное
     first_msg = messages[0]
     user = first_msg.from_user
     user_id = user.id if user else 0
     username = user.username if user else None
     
-    # Собираем все медиа из альбома
     all_media = []
     combined_text = ""
     
@@ -298,7 +312,6 @@ async def handle_album(chat_id, messages, context):
         if text:
             combined_text += text + "\n"
     
-    # Используем первый медиафайл как основной
     main_media_type = all_media[0][0] if all_media else 'text'
     main_file_id = all_media[0][1] if all_media else None
     
@@ -306,7 +319,7 @@ async def handle_album(chat_id, messages, context):
 
 
 async def process_single_message(message, user_id, username, text, media_type, file_id, context):
-    """Обработка одного сообщения (или альбома)"""
+    """Обработка одного сообщения или собранного альбома"""
     if not text and not file_id:
         return
     
@@ -372,7 +385,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
                 f"Категория: <code>{category}</code>\n"
                 f"Причина ИИ: <i>{reason}</i>\n"
                 f"Пользователь: @{username or user_id}\n"
-                f"{' Ночное время' if night_mode else ''}"
+                f"{'🌙 Ночное время' if night_mode else ''}"
             ),
             reply_to_message_id=forwarded.message_id,
             reply_markup=reply_markup,
@@ -448,16 +461,16 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка постов ИЗ КАНАЛА (когда они приходят в чат канала)"""
+    """Обработка постов, опубликованных самим каналом"""
     message = update.channel_post
     if not message:
         return
     
-    # ✅ ИГНОРИРУЕМ посты из целевого канала (чтобы не было круговорота)
+    # Игнорируем посты из нашего целевого канала, чтобы не было круговорота
     if message.chat_id == TARGET_CHANNEL_ID:
-        print("🔄 Игнорируем пост из канала (предотвращаем круговорот)")
         return
     
+    # Дальнейшая логика для других каналов (если нужно)
     forward_from = getattr(message, 'forward_from', None)
     if not forward_from:
         return
@@ -528,12 +541,10 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     
     msg = await update.message.reply_text("🤖 Начинаю изучение канала и правил (это займёт ~20 секунд)...")
-    
     knowledge = await learn_channel_knowledge(context.bot, SOURCE_CHAT_ID)
     
     await msg.edit_text(
-        f"✅ <b>База знаний обновлена!</b>\n\n"
-        f"<i>{knowledge[:800]}...</i>",
+        f"✅ <b>База знаний обновлена!</b>\n\n<i>{knowledge[:800]}...</i>",
         parse_mode="HTML"
     )
 
@@ -552,7 +563,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .execute()
         
         if not result.data:
-            await update.message.reply_text(" Нет активных объявлений в работе.")
+            await update.message.reply_text("📭 Нет активных объявлений в работе.")
             return
         
         text = "🛠 <b>Объявления, взятые в работу:</b>\n\n"
@@ -601,7 +612,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML"
         )
     except Exception as e:
-        await update.message.reply_text(f" Ошибка: {e}")
+        await update.message.reply_text(f"❌ Ошибка: {e}")
 
 
 # === ЗАПУСК ===
@@ -617,10 +628,8 @@ async def cleanup_job(context):
 
 
 def main():
-    # Создаём приложение
     application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     
-    # Добавляем обработчики
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("learn", learn_command))
     application.add_handler(CommandHandler("stats", stats_command))
@@ -628,16 +637,12 @@ def main():
     
     application.add_handler(CallbackQueryHandler(admin_review_callback, pattern=r"^(approve|reject|work)_\d+(_\d+_\d+)?$"))
     
-    # ✅ Добавляем фильтр чтобы обрабатывать только сообщения из ИСХОДНОГО чата
-    application.add_handler(MessageHandler(
-        filters.ALL & ~filters.COMMAND & filters.Chat(chat_id=SOURCE_CHAT_ID), 
-        handle_message
-    ))
+    # Обрабатываем сообщения из группы и личные сообщения каналу
+    application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
     
-    # ✅ Обработчик постов из канала
+    # Обрабатываем посты самого канала
     application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
     
-    # Добавляем job queue для расписания
     application.job_queue.run_daily(
         lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
         time=dt_time(hour=4, minute=7)
@@ -650,10 +655,9 @@ def main():
     application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
     
     print("✅ Бот готов к работе. Запускаю webhook...")
-    print(f"📥 SOURCE_CHAT_ID: {SOURCE_CHAT_ID}")
-    print(f"📤 TARGET_CHANNEL_ID: {TARGET_CHANNEL_ID}")
+    print(f"📥 SOURCE_CHAT_ID (группа): {SOURCE_CHAT_ID}")
+    print(f"📤 TARGET_CHANNEL_ID (канал): {TARGET_CHANNEL_ID}")
     
-    # Запускаем webhook сервер
     application.run_webhook(
         listen="0.0.0.0",
         port=PORT,
