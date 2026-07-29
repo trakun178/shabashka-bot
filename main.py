@@ -30,7 +30,7 @@ PORT = int(os.getenv('PORT', 8080))
 URL = os.getenv('RENDER_EXTERNAL_URL', 'https://shabashka-bot.onrender.com')
 
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
-    raise ValueError("❌ Не все переменные окружения установлены! Проверьте .env")
+    raise ValueError(" Не все переменные окружения установлены! Проверьте .env")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -43,6 +43,9 @@ ADMIN_KEYWORDS = [
 ]
 
 WORK_LOCK_HOURS = 24
+
+# Хранилище для группировки альбомов
+album_cache = {}
 
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
@@ -219,10 +222,16 @@ async def cleanup_expired_queue():
 # === ОБРАБОТЧИКИ СООБЩЕНИЙ ===
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка сообщений из ИСХОДНОГО чата (не из канала!)"""
     message = update.message
-    if not message or message.chat_id != SOURCE_CHAT_ID:
+    if not message:
         return
     
+    # ✅ ИГНОРИРУЕМ сообщения из канала (чтобы не было круговорота)
+    if message.chat_id != SOURCE_CHAT_ID:
+        return
+    
+    # Игнорируем служебные сообщения
     if await is_service_message(message):
         return
     
@@ -230,13 +239,74 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         return
 
-    # ✅ УБРАНА ПРОВЕРКА get_message() - она создавала ложные срабатывания
-    # Теперь обрабатываем сообщение сразу
-
     user_id = user.id
     username = user.username
     text, media_type, file_id = get_message_content(message)
     
+    if not text and not file_id:
+        return
+    
+    # ✅ ПРОВЕРКА НА АЛЬБОМ - ждём все фото из альбома
+    media_group_id = getattr(message, 'media_group_id', None)
+    
+    if media_group_id:
+        # Это часть альбома - ждём остальные фото
+        if media_group_id not in album_cache:
+            album_cache[media_group_id] = {
+                'messages': [],
+                'timer': None
+            }
+        
+        album_cache[media_group_id]['messages'].append(message)
+        
+        # Если уже есть таймер - сбрасываем его
+        if album_cache[media_group_id]['timer']:
+            album_cache[media_group_id]['timer'].cancel()
+        
+        # Создаём новый таймер на 2 секунды
+        async def process_album():
+            await handle_album(message.chat_id, album_cache[media_group_id]['messages'], context)
+            del album_cache[media_group_id]
+        
+        album_cache[media_group_id]['timer'] = asyncio.create_task(asyncio.sleep(2))
+        asyncio.create_task(process_album())
+        return
+    
+    # Обычное сообщение (не альбом)
+    await process_single_message(message, user_id, username, text, media_type, file_id, context)
+
+
+async def handle_album(chat_id, messages, context):
+    """Обработка альбома (несколько фото/видео)"""
+    if not messages:
+        return
+    
+    # Берём первое сообщение как основное
+    first_msg = messages[0]
+    user = first_msg.from_user
+    user_id = user.id if user else 0
+    username = user.username if user else None
+    
+    # Собираем все медиа из альбома
+    all_media = []
+    combined_text = ""
+    
+    for msg in messages:
+        text, media_type, file_id = get_message_content(msg)
+        if file_id:
+            all_media.append((media_type, file_id))
+        if text:
+            combined_text += text + "\n"
+    
+    # Используем первый медиафайл как основной
+    main_media_type = all_media[0][0] if all_media else 'text'
+    main_file_id = all_media[0][1] if all_media else None
+    
+    await process_single_message(first_msg, user_id, username, combined_text, main_media_type, main_file_id, context)
+
+
+async def process_single_message(message, user_id, username, text, media_type, file_id, context):
+    """Обработка одного сообщения (или альбома)"""
     if not text and not file_id:
         return
     
@@ -302,13 +372,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Категория: <code>{category}</code>\n"
                 f"Причина ИИ: <i>{reason}</i>\n"
                 f"Пользователь: @{username or user_id}\n"
-                f"{'🌙 Ночное время' if night_mode else ''}"
+                f"{' Ночное время' if night_mode else ''}"
             ),
             reply_to_message_id=forwarded.message_id,
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
-        print("️ Отправлено админу на проверку")
+        print("⚠️ Отправлено админу на проверку")
 
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -378,8 +448,14 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка постов ИЗ КАНАЛА (когда они приходят в чат канала)"""
     message = update.channel_post
-    if not message or message.chat_id != TARGET_CHANNEL_ID:
+    if not message:
+        return
+    
+    # ✅ ИГНОРИРУЕМ посты из целевого канала (чтобы не было круговорота)
+    if message.chat_id == TARGET_CHANNEL_ID:
+        print("🔄 Игнорируем пост из канала (предотвращаем круговорот)")
         return
     
     forward_from = getattr(message, 'forward_from', None)
@@ -525,7 +601,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML"
         )
     except Exception as e:
-        await update.message.reply_text(f"❌ Ошибка: {e}")
+        await update.message.reply_text(f" Ошибка: {e}")
 
 
 # === ЗАПУСК ===
@@ -552,7 +628,13 @@ def main():
     
     application.add_handler(CallbackQueryHandler(admin_review_callback, pattern=r"^(approve|reject|work)_\d+(_\d+_\d+)?$"))
     
-    application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
+    # ✅ Добавляем фильтр чтобы обрабатывать только сообщения из ИСХОДНОГО чата
+    application.add_handler(MessageHandler(
+        filters.ALL & ~filters.COMMAND & filters.Chat(chat_id=SOURCE_CHAT_ID), 
+        handle_message
+    ))
+    
+    # ✅ Обработчик постов из канала
     application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_channel_post))
     
     # Добавляем job queue для расписания
@@ -568,6 +650,8 @@ def main():
     application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
     
     print("✅ Бот готов к работе. Запускаю webhook...")
+    print(f"📥 SOURCE_CHAT_ID: {SOURCE_CHAT_ID}")
+    print(f"📤 TARGET_CHANNEL_ID: {TARGET_CHANNEL_ID}")
     
     # Запускаем webhook сервер
     application.run_webhook(
