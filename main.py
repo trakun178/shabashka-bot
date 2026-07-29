@@ -1,6 +1,5 @@
 import os
 import re
-import json
 import asyncio
 from datetime import datetime, date, timedelta, time as dt_time
 from dotenv import load_dotenv
@@ -27,7 +26,7 @@ GROQ_API_KEY = os.getenv('GROQ_API_KEY') or ''
 SOURCE_CHAT_ID = int(os.getenv('SOURCE_CHAT_ID') or '0')
 TARGET_CHANNEL_ID = int(os.getenv('TARGET_CHANNEL_ID') or '0')
 ADMIN_USER_ID = int(os.getenv('ADMIN_USER_ID') or '0')
-PORT = int(os.getenv('PORT', 8080))  # Порт для webhook
+PORT = int(os.getenv('PORT', 8080))
 URL = os.getenv('RENDER_EXTERNAL_URL', 'https://shabashka-bot.onrender.com')
 
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
@@ -43,7 +42,6 @@ ADMIN_KEYWORDS = [
     'мут', 'тишина', 'ограничение', 'удалено'
 ]
 
-DELAY_SECONDS = 0  # Отключаем задержку для теста
 WORK_LOCK_HOURS = 24
 
 
@@ -231,14 +229,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = message.from_user
     if not user:
         return
-    
-    await asyncio.sleep(DELAY_SECONDS)
-    
-    try:
-        await context.bot.get_message(chat_id=message.chat_id, message_id=message.message_id)
-    except Exception:
-        print("⏭️ Сообщение удалено другим ботом во время задержки. Пропускаем.")
-        return
+
+    # ✅ УБРАНА ПРОВЕРКА get_message() - она создавала ложные срабатывания
+    # Теперь обрабатываем сообщение сразу
 
     user_id = user.id
     username = user.username
@@ -315,7 +308,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
-        print("⚠️ Отправлено админу на проверку")
+        print("️ Отправлено админу на проверку")
 
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -525,7 +518,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         queue_count = getattr(in_progress, 'count', 0) or 0
         
         await update.message.reply_text(
-            f" <b>Статистика:</b>\n\n"
+            f"📊 <b>Статистика:</b>\n\n"
             f"Всего постов: {total_count}\n"
             f"Сегодня: {today_count}\n"
             f"Взято в работу: {queue_count}",
@@ -577,11 +570,10 @@ def main():
     print("✅ Бот готов к работе. Запускаю webhook...")
     
     # Запускаем webhook сервер
-    # Render автоматически устанавливает переменную PORT
     application.run_webhook(
         listen="0.0.0.0",
         port=PORT,
-        url_path=BOT_TOKEN,  # Секретный путь для безопасности
+        url_path=BOT_TOKEN,
         webhook_url=f"{URL}/{BOT_TOKEN}"
     )
 
