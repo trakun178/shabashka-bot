@@ -234,19 +234,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     
     # 2. ИГНОРИРУЕМ, если сообщение отправлено ОТ ИМЕНИ канала (пост канала в группе)
-    if message.sender_chat and message.sender_chat.id == TARGET_CHANNEL_ID:
+    if getattr(message, 'sender_chat', None) and message.sender_chat.id == TARGET_CHANNEL_ID:
         print("🔄 Игнорируем сообщение, опубликованное от имени канала")
         return
         
-    # 3. ИГНОРИРУЕМ, если это пересылка ИЗ нашего канала (защита от круговорота)
-    if message.forward_from_chat and message.forward_from_chat.id == TARGET_CHANNEL_ID:
-        print("🔄 Игнорируем пересылку из канала (предотвращаем дубликат)")
-        return
-        
-    # 4. Если это группа, игнорируем ЛЮБЫЕ пересылки от других юзеров/каналов
-    if chat_id == SOURCE_CHAT_ID and (message.forward_from or message.forward_from_chat):
-        sender = message.forward_from.username if message.forward_from else message.forward_from_chat.title
-        print(f"🔄 Игнорируем пересылку в группе от: {sender}")
+    # 3. ИГНОРИРУЕМ пересланные сообщения в исходной группе (защита от репостов и круговорота)
+    # Используем getattr для совместимости с PTB 21.x (forward_origin вместо forward_from_chat)
+    if chat_id == SOURCE_CHAT_ID and getattr(message, 'forward_origin', None):
+        print("🔄 Игнорируем пересланное сообщение в группе")
         return
     
     # Игнорируем служебные сообщения
@@ -264,7 +259,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text and not file_id:
         return
     
-    # 5. ПРОВЕРКА НА АЛЬБОМ (группировка нескольких фото)
+    # 4. ПРОВЕРКА НА АЛЬБОМ (группировка нескольких фото)
     media_group_id = getattr(message, 'media_group_id', None)
     
     if media_group_id:
@@ -470,16 +465,21 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
     if message.chat_id == TARGET_CHANNEL_ID:
         return
     
-    # Дальнейшая логика для других каналов (если нужно)
-    forward_from = getattr(message, 'forward_from', None)
-    if not forward_from:
+    # Безопасная проверка пересылки для PTB 21.x
+    forward_origin = getattr(message, 'forward_origin', None)
+    if not forward_origin:
         return
     
     if await is_service_message(message):
         return
     
-    user_id = forward_from.id
-    username = forward_from.username
+    # Извлекаем данные пользователя из forward_origin (PTB 21.x)
+    sender_user = getattr(forward_origin, 'sender_user', None)
+    if not sender_user:
+        return
+        
+    user_id = sender_user.id
+    username = sender_user.username
     text, media_type, file_id = get_message_content(message)
     
     if not text and not file_id:
@@ -487,7 +487,8 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     active_work = await is_user_in_work(user_id)
     if active_work:
-        await message.delete()
+        try: await message.delete()
+        except: pass
         return
     
     classification = await classify_message(text, message.chat_id)
@@ -495,13 +496,15 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     ok, ban_reason = await check_banned(text)
     if not ok:
-        await message.delete()
+        try: await message.delete()
+        except: pass
         return
     
     phone = await extract_phone(text)
     ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id)
     if not ok:
-        await message.delete()
+        try: await message.delete()
+        except: pass
         return
     
     if category in ['SERVICE', 'SEARCH']:
@@ -517,7 +520,8 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
             'file_id': file_id
         }).execute()
     else:
-        await message.delete()
+        try: await message.delete()
+        except: pass
 
 
 # === КОМАНДЫ ===
