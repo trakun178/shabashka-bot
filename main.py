@@ -269,7 +269,6 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text, ca
         print("✅ Сохранено в БД")
     except Exception as e:
         print(f"❌ Ошибка сохранения в БД: {e}")
-        # Пробуем без media_type и file_id
         try:
             post_data.pop('media_type', None)
             post_data.pop('file_id', None)
@@ -288,23 +287,39 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     chat_id = message.chat_id
+    user = message.from_user
+    sender_chat = getattr(message, 'sender_chat', None)
 
+    # ДЕТАЛЬНОЕ ЛОГИРОВАНИЕ
+    print(f"📨 Входящее сообщение:")
+    print(f"   chat_id: {chat_id}")
+    print(f"   from_user: {user.id if user else 'None'} (@{user.username if user else 'N/A'})")
+    print(f"   sender_chat: {sender_chat.id if sender_chat else 'None'}")
+    print(f"   text: {(message.text or message.caption or '')[:50]}")
+
+    # 1. Разрешаем сообщения ТОЛЬКО из исходной группы ИЛИ прямые сообщения каналу
     if chat_id != SOURCE_CHAT_ID and chat_id != TARGET_CHANNEL_ID:
+        print(f"   ❌ Игнорируем: chat_id не совпадает")
         return
 
-    if getattr(message, 'sender_chat', None) and message.sender_chat.id == TARGET_CHANNEL_ID:
-        print("🔄 Игнорируем сообщение, опубликованное от имени канала")
+    # 2. ИГНОРИРУЕМ только если сообщение от имени канала И оно в ГРУППЕ
+    # (это посты канала, которые автоматически появляются в группе для обсуждений)
+    # ВАЖНО: не блокируем личные сообщения каналу (chat_id == TARGET_CHANNEL_ID)
+    if sender_chat and sender_chat.id == TARGET_CHANNEL_ID and chat_id == SOURCE_CHAT_ID:
+        print("🔄 Игнорируем пост канала в группе")
         return
 
+    # 3. ИГНОРИРУЕМ пересланные сообщения в исходной группе
     if chat_id == SOURCE_CHAT_ID and getattr(message, 'forward_origin', None):
         print("🔄 Игнорируем пересланное сообщение в группе")
         return
 
+    # Игнорируем служебные сообщения
     if await is_service_message(message):
         return
 
-    user = message.from_user
     if not user:
+        print("   ️ Нет from_user")
         return
 
     user_id = user.id
@@ -312,6 +327,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text, media_type, file_id = get_message_content(message)
 
     if not text and not file_id:
+        print("   ⚠️ Нет текста и медиа")
         return
 
     # ПРОВЕРКА НА АЛЬБОМ
@@ -358,6 +374,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    print(f"   ✅ Передаём в обработку: user={user_id}, media={media_type}")
     await process_single_message(message, user_id, username, text, media_type, file_id, context)
 
 
@@ -391,7 +408,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
     classification = await classify_message(combined_text, chat_id)
     category = classification['category']
     reason = classification['reason']
-    print(f"🤖 ИИ (альбом): {category} | {reason}")
+    print(f" ИИ (альбом): {category} | {reason}")
 
     ok, ban_reason = await check_banned(combined_text)
     if not ok:
@@ -411,7 +428,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
     try:
         media_group = []
         for i, (media_type, file_id) in enumerate(all_media):
-            # ✅ ИСПРАВЛЕНИЕ: передаём caption СРАЗУ в конструктор
+            # ✅ caption передаётся СРАЗУ в конструктор
             caption = combined_text[:1024] if (i == 0 and combined_text) else None
             
             if media_type == 'photo':
@@ -471,7 +488,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
     phone = await extract_phone(text)
     ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id)
     if not ok:
-        print(f" {dup_reason}")
+        print(f"❌ {dup_reason}")
         return
 
     night_mode = not is_working_hours()
@@ -555,9 +572,9 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
-            print(" Админ отклонил и удалил")
+            print("❌ Админ отклонил и удалил")
         except Exception as e:
-            print(f"️ Не удалось удалить сообщение: {e}")
+            print(f"⚠️ Не удалось удалить сообщение: {e}")
             await query.edit_message_text(f"⚠️ Не удалось удалить: {e}")
 
     elif action == 'work':
@@ -654,7 +671,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await message.delete()
         except Exception as e:
-            print(f"⚠️ Не удалось удалить дубликат: {e}")
+            print(f"️ Не удалось удалить дубликат: {e}")
         return
 
     if category in ['SERVICE', 'SEARCH']:
@@ -675,7 +692,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_USER_ID:
         return
     await update.message.reply_text(
-        " <b>Бот-админ Шабашка DNR активен.</b>\n\n"
+        "🤖 <b>Бот-админ Шабашка DNR активен.</b>\n\n"
         "Команды:\n"
         "/learn — обновить базу знаний канала\n"
         "/stats — статистика\n"
@@ -715,7 +732,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("📭 Нет активных объявлений в работе.")
             return
 
-        text = "🛠 <b>Объявления, взятые в работу:</b>\n\n"
+        text = " <b>Объявления, взятые в работу:</b>\n\n"
         for item in result.data:
             username = item.get('username') or item.get('user_id')
             created = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
@@ -762,7 +779,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML"
         )
     except Exception as e:
-        print(f" Ошибка /stats: {e}")
+        print(f"❌ Ошибка /stats: {e}")
         await update.message.reply_text(f"❌ Ошибка: {e}")
 
 
