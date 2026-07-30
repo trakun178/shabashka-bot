@@ -30,6 +30,14 @@ ADMIN_USER_ID = int(os.getenv('ADMIN_USER_ID') or '0')
 PORT = int(os.getenv('PORT', 8080))
 URL = os.getenv('RENDER_EXTERNAL_URL', 'https://shabashka-bot.onrender.com')
 
+# ID для личных сообщений каналу (из переменной окружения или автоматически)
+MESSAGE_CHANNEL_ID = os.getenv('MESSAGE_CHANNEL_ID')
+if MESSAGE_CHANNEL_ID:
+    MESSAGE_CHANNEL_ID = int(MESSAGE_CHANNEL_ID)
+else:
+    # Автоматическое преобразование если переменная не задана
+    MESSAGE_CHANNEL_ID = int(f"-2{str(TARGET_CHANNEL_ID)[1:]}")
+
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
     raise ValueError("❌ Не все переменные окружения установлены! Проверьте .env")
 
@@ -163,7 +171,7 @@ async def check_banned(text: str) -> tuple:
             if item['keyword'].lower() in text.lower():
                 return (False, f"Запрещено: {item['content_type']} - {item['keyword']}")
     except Exception as e:
-        print(f" Ошибка проверки banned: {e}")
+        print(f"❌ Ошибка проверки banned: {e}")
     return (True, "OK")
 
 
@@ -228,7 +236,7 @@ def cleanup_stale_albums():
         if timer and not timer.done():
             timer.cancel()
         del album_cache[aid]
-        print(f" Очистка зависшего альбома: {aid}")
+        print(f"🧹 Очистка зависшего альбома: {aid}")
 
 
 class FakeMessage:
@@ -299,16 +307,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     print(f"   text: {(message.text or message.caption or '')[:50]}")
     print(f"   SOURCE_CHAT_ID: {SOURCE_CHAT_ID}")
     print(f"   TARGET_CHANNEL_ID: {TARGET_CHANNEL_ID}")
-
-    # 1. Преобразуем TARGET_CHANNEL_ID для личных сообщений каналу
-    # Telegram использует -2074470986185 вместо -1004470986185
-    channel_dm_id = int(f"-2{str(TARGET_CHANNEL_ID)[1:]}")  # -100... → -20...
-    
-    print(f"   channel_dm_id (для личных сообщений): {channel_dm_id}")
+    print(f"   MESSAGE_CHANNEL_ID: {MESSAGE_CHANNEL_ID}")
 
     # 2. Проверяем, откуда пришло сообщение
     if chat_id == SOURCE_CHAT_ID:
-        print("    Сообщение из ГРУППЫ")
+        print("   📍 Сообщение из ГРУППЫ")
         # ИГНОРИРУЕМ посты канала в группе (от имени канала)
         if sender_chat and sender_chat.id == TARGET_CHANNEL_ID:
             print("   🔄 Игнорируем пост канала в группе")
@@ -318,8 +321,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print("   🔄 Игнорируем пересланное сообщение в группе")
             return
             
-    elif chat_id == TARGET_CHANNEL_ID or chat_id == channel_dm_id:
-        print("    Сообщение из ЛИЧНЫХ СООБЩЕНИЙ КАНАЛУ")
+    elif chat_id == TARGET_CHANNEL_ID or chat_id == MESSAGE_CHANNEL_ID:
+        print("   📍 Сообщение из ЛИЧНЫХ СООБЩЕНИЙ КАНАЛУ")
         # Это личные сообщения каналу — обрабатываем
         
     else:
@@ -397,7 +400,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
     if not messages:
         return
 
-    print(f" Обработка альбома: {len(messages)} медиа")
+    print(f"📦 Обработка альбома: {len(messages)} медиа")
 
     first_msg = messages[0]
 
@@ -416,7 +419,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
     # Сначала все проверки
     active_work = await is_user_in_work(user_id)
     if active_work:
-        print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
+        print(f"️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
         return
 
     classification = await classify_message(combined_text, chat_id)
@@ -545,7 +548,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
             text=(
-                f"️ <b>Требует проверки!</b>\n"
+                f"⚠️ <b>Требует проверки!</b>\n"
                 f"Категория: <code>{category}</code>\n"
                 f"Причина ИИ: <i>{reason}</i>\n"
                 f"Пользователь: @{username or user_id}\n"
@@ -555,7 +558,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
-        print("⚠️ Отправлено админу на проверку")
+        print("️ Отправлено админу на проверку")
 
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -627,7 +630,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             print(f"🛠 Админ взял пользователя {user_id} в работу")
         except Exception as e:
-            print(f"❌ Ошибка при взятии в работу: {e}")
+            print(f" Ошибка при взятии в работу: {e}")
             await query.edit_message_text(f"❌ Ошибка: {e}")
 
 
@@ -667,7 +670,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await message.delete()
         except Exception as e:
-            print(f"⚠️ Не удалось удалить пост пользователя {user_id} из канала: {e}")
+            print(f"️ Не удалось удалить пост пользователя {user_id} из канала: {e}")
         return
 
     classification = await classify_message(text, message.chat_id)
@@ -678,7 +681,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await message.delete()
         except Exception as e:
-            print(f"⚠️ Не удалось удалить запрещённый пост: {e}")
+            print(f"️ Не удалось удалить запрещённый пост: {e}")
         return
 
     phone = await extract_phone(text)
@@ -699,7 +702,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await message.delete()
         except Exception as e:
-            print(f"️ Не удалось удалить нерелевантный пост: {e}")
+            print(f"⚠️ Не удалось удалить нерелевантный пост: {e}")
 
 
 # === КОМАНДЫ ===
@@ -708,7 +711,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_USER_ID:
         return
     await update.message.reply_text(
-        " <b>Бот-админ Шабашка DNR активен.</b>\n\n"
+        "🤖 <b>Бот-админ Шабашка DNR активен.</b>\n\n"
         "Команды:\n"
         "/learn — обновить базу знаний канала\n"
         "/stats — статистика\n"
@@ -849,7 +852,8 @@ def main():
 
     print("✅ Бот готов к работе. Запускаю webhook...")
     print(f"📥 SOURCE_CHAT_ID (группа): {SOURCE_CHAT_ID}")
-    print(f"📤 TARGET_CHANNEL_ID (канал): {TARGET_CHANNEL_ID}")
+    print(f" TARGET_CHANNEL_ID (канал): {TARGET_CHANNEL_ID}")
+    print(f"💬 MESSAGE_CHANNEL_ID (личные сообщения каналу): {MESSAGE_CHANNEL_ID}")
     print(f"⏱ Задержка перед обработкой: {DELAY_SECONDS} сек")
 
     application.run_webhook(
