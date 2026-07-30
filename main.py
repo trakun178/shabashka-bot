@@ -147,7 +147,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
         if service_posts.data and len(service_posts.data) >= 1:
             return (False, "Лимит: 1 услуга в день")
     except Exception as e:
-        print(f" Ошибка проверки дублей: {e}")
+        print(f"❌ Ошибка проверки дублей: {e}")
         return (True, "OK")
 
     return (True, "OK")
@@ -233,7 +233,7 @@ def cleanup_stale_albums():
 async def save_post_to_db(message, forwarded, user_id, username, phone, text, category, media_type, file_id):
     """Безопасное сохранение поста в Supabase."""
     post_data = {
-        'message_id': forwarded.message_id,
+        'message_id': forwarded.message_id if forwarded else message.message_id,
         'chat_id': message.chat_id,
         'user_id': user_id,
         'username': (username or '').lower(),
@@ -346,11 +346,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_album(chat_id, messages, user_id, username, context):
-    """Обработка альбома — пересылаем ВСЕ фото по очереди."""
+    """Обработка альбома — используем copy_message БЕЗ задержки для сохранения группировки."""
     if not messages:
         return
 
-    print(f"📦 Обработка альбома: {len(messages)} медиа")
+    print(f" Обработка альбома: {len(messages)} медиа")
 
     first_msg = messages[0]
 
@@ -366,7 +366,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
 
     print(f"✅ Альбом собран: {len(all_media)} медиа, текст: {len(combined_text)} симв.")
 
-    # Сначала все проверки, потом пересылка
+    # Сначала все проверки
     active_work = await is_user_in_work(user_id)
     if active_work:
         print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
@@ -379,35 +379,41 @@ async def handle_album(chat_id, messages, user_id, username, context):
 
     ok, ban_reason = await check_banned(combined_text)
     if not ok:
-        print(f"❌ {ban_reason}")
+        print(f" {ban_reason}")
         return
 
     phone = await extract_phone(combined_text)
-    ok, dup_reason = await check_duplicate_today(user_id, username, phone, combined_text, all_media[0][1] if all_media else None)
+    ok, dup_reason = await check_duplicate_today(
+        user_id, username, phone, combined_text,
+        all_media[0][1] if all_media else None
+    )
     if not ok:
-        print(f" {dup_reason}")
+        print(f"❌ {dup_reason}")
         return
 
-    # ПЕРЕСЫЛАЕМ ВСЕ СООБЩЕНИЯ АЛЬБОМА ПО ОЧЕРЕДИ
+    # КОПИРУЕМ ВСЕ СООБЩЕНИЯ АЛЬБОМА БЕЗ ЗАДЕРЖКИ
     try:
-        forwarded_messages = []
+        copied_messages = []
         for msg in messages:
-            forwarded = await msg.forward(chat_id=TARGET_CHANNEL_ID)
-            forwarded_messages.append(forwarded)
-            await asyncio.sleep(0.5)  # Пауза для корректной группировки в канале
+            copied = await context.bot.copy_message(
+                chat_id=TARGET_CHANNEL_ID,
+                from_chat_id=chat_id,
+                message_id=msg.message_id
+            )
+            copied_messages.append(copied)
 
-        print(f"✅ Переслано {len(forwarded_messages)} сообщений из альбома")
+        print(f"✅ Скопировано {len(copied_messages)} сообщений из альбома в канал")
 
         # Сохраняем в БД (используем первое сообщение как представителя)
         main_media_type = all_media[0][0] if all_media else 'text'
         main_file_id = all_media[0][1] if all_media else None
 
         await save_post_to_db(
-            first_msg, forwarded_messages[0], user_id, username, phone,
+            first_msg, copied_messages[0], user_id, username, phone,
             combined_text, category, main_media_type, main_file_id
         )
     except Exception as e:
-        print(f"❌ Ошибка пересылки альбома: {e}")
+        print(f"❌ Ошибка копирования альбома: {e}")
 
 
 async def process_single_message(message, user_id, username, text, media_type, file_id, context):
@@ -417,13 +423,13 @@ async def process_single_message(message, user_id, username, text, media_type, f
 
     active_work = await is_user_in_work(user_id)
     if active_work:
-        print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
+        print(f"️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
         return
 
     classification = await classify_message(text, message.chat_id)
     category = classification['category']
     reason = classification['reason']
-    print(f" ИИ: {category} | {reason}")
+    print(f"🤖 ИИ: {category} | {reason}")
 
     ok, ban_reason = await check_banned(text)
     if not ok:
@@ -440,14 +446,18 @@ async def process_single_message(message, user_id, username, text, media_type, f
 
     if category in ['SERVICE', 'SEARCH']:
         try:
-            forwarded = await message.forward(chat_id=TARGET_CHANNEL_ID)
+            copied = await context.bot.copy_message(
+                chat_id=TARGET_CHANNEL_ID,
+                from_chat_id=message.chat_id,
+                message_id=message.message_id
+            )
             await save_post_to_db(
-                message, forwarded, user_id, username, phone,
+                message, copied, user_id, username, phone,
                 text, category, media_type, file_id
             )
-            print("✅ Переслано в канал")
+            print("✅ Скопировано в канал")
         except Exception as e:
-            print(f"❌ Ошибка пересылки: {e}")
+            print(f"❌ Ошибка копирования: {e}")
 
     else:
         keyboard = [
@@ -461,7 +471,11 @@ async def process_single_message(message, user_id, username, text, media_type, f
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
 
-        forwarded = await message.forward(chat_id=ADMIN_USER_ID)
+        copied = await context.bot.copy_message(
+            chat_id=ADMIN_USER_ID,
+            from_chat_id=message.chat_id,
+            message_id=message.message_id
+        )
 
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
@@ -472,7 +486,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
                 f"Пользователь: @{username or user_id}\n"
                 f"{'🌙 Ночное время' if night_mode else ''}"
             ),
-            reply_to_message_id=forwarded.message_id,
+            reply_to_message_id=copied.message_id,
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
@@ -491,10 +505,13 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         chat_id = int(chat_id_str)
         msg_id = int(msg_id_str)
         try:
-            msg = await context.bot.get_message(chat_id=chat_id, message_id=msg_id)
-            await msg.forward(chat_id=TARGET_CHANNEL_ID)
-            await query.edit_message_text("✅ <b>Одобрено и переслано в канал!</b>", parse_mode="HTML")
-            print("✅ Админ одобрил и переслал")
+            await context.bot.copy_message(
+                chat_id=TARGET_CHANNEL_ID,
+                from_chat_id=chat_id,
+                message_id=msg_id
+            )
+            await query.edit_message_text("✅ <b>Одобрено и опубликовано в канале!</b>", parse_mode="HTML")
+            print("✅ Админ одобрил и опубликовал")
         except Exception as e:
             print(f"❌ Ошибка при одобрении: {e}")
             await query.edit_message_text(f"❌ Ошибка: {e}")
@@ -545,7 +562,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             print(f"🛠 Админ взял пользователя {user_id} в работу")
         except Exception as e:
-            print(f"❌ Ошибка при взятии в работу: {e}")
+            print(f" Ошибка при взятии в работу: {e}")
             await query.edit_message_text(f"❌ Ошибка: {e}")
 
 
@@ -596,7 +613,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await message.delete()
         except Exception as e:
-            print(f"️ Не удалось удалить запрещённый пост: {e}")
+            print(f"⚠️ Не удалось удалить запрещённый пост: {e}")
         return
 
     phone = await extract_phone(text)
@@ -663,7 +680,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .execute()
 
         if not result.data:
-            await update.message.reply_text(" Нет активных объявлений в работе.")
+            await update.message.reply_text("📭 Нет активных объявлений в работе.")
             return
 
         text = "🛠 <b>Объявления, взятые в работу:</b>\n\n"
@@ -678,7 +695,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text(text, parse_mode="HTML")
     except Exception as e:
-        print(f" Ошибка /queue: {e}")
+        print(f"❌ Ошибка /queue: {e}")
         await update.message.reply_text(f"❌ Ошибка: {e}")
 
 
@@ -706,7 +723,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         queue_count = getattr(in_progress, 'count', 0) or 0
 
         await update.message.reply_text(
-            f" <b>Статистика:</b>\n\n"
+            f"📊 <b>Статистика:</b>\n\n"
             f"Всего постов: {total_count}\n"
             f"Сегодня: {today_count}\n"
             f"Взято в работу: {queue_count}",
