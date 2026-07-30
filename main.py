@@ -366,7 +366,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
     if not messages:
         return
 
-    print(f" Обработка альбома: {len(messages)} медиа")
+    print(f"📦 Обработка альбома: {len(messages)} медиа")
 
     first_msg = messages[0]
 
@@ -395,7 +395,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
 
     ok, ban_reason = await check_banned(combined_text)
     if not ok:
-        print(f" {ban_reason}")
+        print(f"❌ {ban_reason}")
         return
 
     phone = await extract_phone(combined_text)
@@ -411,16 +411,15 @@ async def handle_album(chat_id, messages, user_id, username, context):
     try:
         media_group = []
         for i, (media_type, file_id) in enumerate(all_media):
+            # ✅ ИСПРАВЛЕНИЕ: передаём caption СРАЗУ в конструктор
+            caption = combined_text[:1024] if (i == 0 and combined_text) else None
+            
             if media_type == 'photo':
-                media = InputMediaPhoto(media=file_id)
+                media = InputMediaPhoto(media=file_id, caption=caption)
             elif media_type == 'video':
-                media = InputMediaVideo(media=file_id)
+                media = InputMediaVideo(media=file_id, caption=caption)
             else:
                 continue
-            
-            # Добавляем текст только к первому фото
-            if i == 0 and combined_text:
-                media.caption = combined_text[:1024]  # Лимит Telegram на caption
             
             media_group.append(media)
 
@@ -433,7 +432,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
             
             print(f"✅ Отправлен альбом из {len(sent_messages)} фото в канал")
 
-            # Сохраняем в БД (используем первое отправленное сообщение)
+            # Сохраняем в БД
             main_media_type = all_media[0][0] if all_media else 'text'
             main_file_id = all_media[0][1] if all_media else None
 
@@ -444,7 +443,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
                 combined_text, category, main_media_type, main_file_id
             )
     except Exception as e:
-        print(f" Ошибка отправки альбома: {e}")
+        print(f"❌ Ошибка отправки альбома: {e}")
         import traceback
         traceback.print_exc()
 
@@ -456,7 +455,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
 
     active_work = await is_user_in_work(user_id)
     if active_work:
-        print(f"️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
+        print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
         return
 
     classification = await classify_message(text, message.chat_id)
@@ -472,7 +471,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
     phone = await extract_phone(text)
     ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id)
     if not ok:
-        print(f"❌ {dup_reason}")
+        print(f" {dup_reason}")
         return
 
     night_mode = not is_working_hours()
@@ -499,7 +498,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
                 InlineKeyboardButton("❌ Отклонить", callback_data=f"reject_{message.chat_id}_{message.message_id}")
             ],
             [
-                InlineKeyboardButton("🛠 Беру в работу", callback_data=f"work_{user_id:x}_{message.chat_id:x}_{message.message_id:x}")
+                InlineKeyboardButton(" Беру в работу", callback_data=f"work_{user_id:x}_{message.chat_id:x}_{message.message_id:x}")
             ]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
@@ -513,7 +512,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
             text=(
-                f"⚠️ <b>Требует проверки!</b>\n"
+                f"️ <b>Требует проверки!</b>\n"
                 f"Категория: <code>{category}</code>\n"
                 f"Причина ИИ: <i>{reason}</i>\n"
                 f"Пользователь: @{username or user_id}\n"
@@ -556,9 +555,9 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
-            print("❌ Админ отклонил и удалил")
+            print(" Админ отклонил и удалил")
         except Exception as e:
-            print(f"⚠️ Не удалось удалить сообщение: {e}")
+            print(f"️ Не удалось удалить сообщение: {e}")
             await query.edit_message_text(f"⚠️ Не удалось удалить: {e}")
 
     elif action == 'work':
@@ -595,7 +594,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             print(f"🛠 Админ взял пользователя {user_id} в работу")
         except Exception as e:
-            print(f" Ошибка при взятии в работу: {e}")
+            print(f"❌ Ошибка при взятии в работу: {e}")
             await query.edit_message_text(f"❌ Ошибка: {e}")
 
 
@@ -667,7 +666,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await message.delete()
         except Exception as e:
-            print(f"️ Не удалось удалить нерелевантный пост: {e}")
+            print(f"⚠️ Не удалось удалить нерелевантный пост: {e}")
 
 
 # === КОМАНДЫ ===
@@ -676,7 +675,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_USER_ID:
         return
     await update.message.reply_text(
-        "🤖 <b>Бот-админ Шабашка DNR активен.</b>\n\n"
+        " <b>Бот-админ Шабашка DNR активен.</b>\n\n"
         "Команды:\n"
         "/learn — обновить базу знаний канала\n"
         "/stats — статистика\n"
@@ -763,7 +762,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML"
         )
     except Exception as e:
-        print(f"❌ Ошибка /stats: {e}")
+        print(f" Ошибка /stats: {e}")
         await update.message.reply_text(f"❌ Ошибка: {e}")
 
 
