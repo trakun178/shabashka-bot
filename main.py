@@ -254,7 +254,7 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text, ca
     """Безопасное сохранение поста в Supabase."""
     post_data = {
         'message_id': forwarded.message_id if forwarded else message.message_id,
-        'chat_id': message.chat_id,
+        'chat_id': message.chat_id if message else (forwarded.chat_id if forwarded else 0),
         'user_id': user_id,
         'username': (username or '').lower(),
         'phone': phone,
