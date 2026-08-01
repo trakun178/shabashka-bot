@@ -61,6 +61,10 @@ DELAY_SECONDS = 60  # Задержка перед обработкой
 album_cache = {}
 ALBUM_CACHE_TTL = 90  # секунд
 
+# Кеш для модерации альбомов: key = первое пересланное админу message_id,
+# value = {"originals": [(chat_id, msg_id), ...], "user_id": ..., ...}
+album_review_cache = {}
+
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
 
@@ -445,36 +449,84 @@ async def handle_album(chat_id, messages, user_id, username, context):
         print(f"❌ {dup_reason}")
         return
 
-    # ✅ ПЕРЕСЫЛАЕМ ВСЕ СООБЩЕНИЯ АЛЬБОМА С ЗАДЕРЖКОЙ 0.5 СЕКУНДЫ
-    try:
-        forwarded_messages = []
-        for i, msg in enumerate(messages):
-            forwarded = await context.bot.forward_message(
-                chat_id=TARGET_CHANNEL_ID,
-                from_chat_id=chat_id,
-                message_id=msg.message_id
-            )
-            forwarded_messages.append(forwarded)
-            print(f"   ✅ Переслано фото {i+1}/{len(messages)}")
-            
-            # Задержка между пересылками (кроме последнего)
-            if i < len(messages) - 1:
-                await asyncio.sleep(0.5)
+    night_mode = not is_working_hours()
 
-        print(f"✅ Переслан альбом из {len(forwarded_messages)} фото в канал")
-
-        # Сохраняем в БД (используем первое пересланное сообщение)
-        main_media_type = all_media[0][0] if all_media else 'text'
-        main_file_id = all_media[0][1] if all_media else None
-
-        await save_post_to_db(
-            first_msg, forwarded_messages[0], user_id, username, phone,
-            combined_text, category, main_media_type, main_file_id
+    async def forward_one(target_chat_id, msg):
+        return await context.bot.forward_message(
+            chat_id=target_chat_id,
+            from_chat_id=chat_id,
+            message_id=msg.message_id
         )
-    except Exception as e:
-        print(f"❌ Ошибка пересылки альбома: {e}")
-        import traceback
-        traceback.print_exc()
+
+    if category in ['SERVICE', 'SEARCH']:
+        # ✅ ПЕРЕСЫЛАЕМ ВЕСЬ АЛЬБОМ ОДНОВРЕМЕННО в канал
+        # asyncio.gather отправляет все запросы параллельно — Telegram
+        # серверно группирует их в один альбом с пометкой «Переслано от»
+        try:
+            forwarded_messages = await asyncio.gather(
+                *[forward_one(TARGET_CHANNEL_ID, msg) for msg in messages]
+            )
+            print(f"✅ Переслан альбом из {len(forwarded_messages)} фото в канал (одним постом)")
+
+            main_media_type = all_media[0][0] if all_media else 'text'
+            main_file_id = all_media[0][1] if all_media else None
+
+            await save_post_to_db(
+                first_msg, forwarded_messages[0], user_id, username, phone,
+                combined_text, category, main_media_type, main_file_id
+            )
+        except Exception as e:
+            print(f"❌ Ошибка пересылки альбома: {e}")
+            import traceback
+            traceback.print_exc()
+
+    else:
+        # ⚠️ АЛЬБОМ ТРЕБУЕТ МОДЕРАЦИИ — пересылаем админу как альбом
+        try:
+            forwarded_to_admin = await asyncio.gather(
+                *[forward_one(ADMIN_USER_ID, msg) for msg in messages]
+            )
+
+            # Сохраняем ссылки на оригиналы для кнопок одобрения/отклонения
+            first_admin_msg_id = forwarded_to_admin[0].message_id
+            album_review_cache[first_admin_msg_id] = {
+                'originals': [(chat_id, msg.message_id) for msg in messages],
+                'user_id': user_id,
+                'username': username,
+                'category': category,
+                'text': combined_text,
+                'phone': phone,
+                'media': all_media,
+            }
+
+            keyboard = [
+                [
+                    InlineKeyboardButton("✅ Опубликовать", callback_data=f"album_approve_{first_admin_msg_id}"),
+                    InlineKeyboardButton("❌ Отклонить", callback_data=f"album_reject_{first_admin_msg_id}")
+                ],
+                [
+                    InlineKeyboardButton("🛠 Беру в работу", callback_data=f"work_{user_id:x}_{chat_id:x}_{first_msg.message_id:x}")
+                ]
+            ]
+
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=(
+                    f"⚠️ <b>Альбом требует проверки!</b> ({len(messages)} фото)\n"
+                    f"Категория: <code>{category}</code>\n"
+                    f"Причина ИИ: <i>{reason}</i>\n"
+                    f"Пользователь: @{username or user_id}\n"
+                    f"{'🌙 Ночное время' if night_mode else ''}"
+                ),
+                reply_to_message_id=first_admin_msg_id,
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="HTML"
+            )
+            print(f"⚠️ Альбом ({len(messages)} фото) отправлен админу на проверку")
+        except Exception as e:
+            print(f"❌ Ошибка пересылки альбома админу: {e}")
+            import traceback
+            traceback.print_exc()
 
 
 async def process_single_message(message, user_id, username, text, media_type, file_id, context):
@@ -563,7 +615,59 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
     parts = query.data.split('_')
     action = parts[0]
 
-    if action == 'approve':
+    if action == 'album_approve':
+        # Одобрение альбома — пересылаем все оригинальные сообщения в канал
+        review_key = int(parts[2])
+        album_data = album_review_cache.pop(review_key, None)
+        if not album_data:
+            await query.edit_message_text("⚠️ Данные альбома устарели.", parse_mode="HTML")
+            return
+        try:
+            async def fwd(target, orig):
+                return await context.bot.forward_message(
+                    chat_id=target, from_chat_id=orig[0], message_id=orig[1]
+                )
+            forwarded = await asyncio.gather(
+                *[fwd(TARGET_CHANNEL_ID, orig) for orig in album_data['originals']]
+            )
+            main_mt = album_data['media'][0][0] if album_data['media'] else 'text'
+            main_fid = album_data['media'][0][1] if album_data['media'] else None
+            await save_post_to_db(
+                None, forwarded[0], album_data['user_id'], album_data['username'],
+                album_data['phone'], album_data['text'], album_data['category'],
+                main_mt, main_fid
+            )
+            await query.edit_message_text(
+                f"✅ <b>Альбом одобрен и опубликован!</b> ({len(album_data['originals'])} фото)",
+                parse_mode="HTML"
+            )
+            print(f"✅ Админ одобрил альбом ({len(album_data['originals'])} фото)")
+        except Exception as e:
+            print(f"❌ Ошибка публикации альбома: {e}")
+            await query.edit_message_text(f"❌ Ошибка: {e}")
+
+    elif action == 'album_reject':
+        # Отклонение альбома — удаляем все оригинальные сообщения
+        review_key = int(parts[2])
+        album_data = album_review_cache.pop(review_key, None)
+        if not album_data:
+            await query.edit_message_text("⚠️ Данные альбома устарели.", parse_mode="HTML")
+            return
+        try:
+            for orig_chat_id, orig_msg_id in album_data['originals']:
+                try:
+                    await context.bot.delete_message(chat_id=orig_chat_id, message_id=orig_msg_id)
+                except Exception as e:
+                    print(f"⚠️ Не удалось удалить сообщение {orig_msg_id}: {e}")
+            await query.edit_message_text(
+                f"❌ <b>Альбом отклонён и удалён.</b> ({len(album_data['originals'])} фото)",
+                parse_mode="HTML"
+            )
+            print(f"❌ Админ отклонил альбом ({len(album_data['originals'])} фото)")
+        except Exception as e:
+            await query.edit_message_text(f"⚠️ Ошибка: {e}")
+
+    elif action == 'approve':
         _, chat_id_str, msg_id_str = parts
         chat_id = int(chat_id_str)
         msg_id = int(msg_id_str)
@@ -823,7 +927,7 @@ def main():
     # Callback-кнопки админа
     application.add_handler(CallbackQueryHandler(
         admin_review_callback,
-        pattern=r"^(approve|reject|work)_[0-9a-f]+(_[0-9a-f]+)+$"
+        pattern=r"^(approve|reject|work|album_approve|album_reject)_.+$"
     ))
 
     # Сообщения из группы и личные сообщения каналу
