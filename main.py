@@ -14,7 +14,7 @@ from pytz import timezone as pytz_timezone
 
 # Импорт наших модулей
 from knowledge import learn_channel_knowledge, get_channel_knowledge
-from classifier import classify_message
+from classifier import classify_message, classify_album
 from schedule import is_working_hours, notify_schedule_change, MOSCOW_TZ
 
 load_dotenv()
@@ -444,7 +444,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
         print(f"️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
         return
 
-    classification = await classify_message(combined_text, chat_id)
+    classification = await classify_album(combined_text, messages, chat_id, context.bot)
     category = classification['category']
     reason = classification['reason']
     print(f"🤖 ИИ (альбом): {category} | {reason}")
@@ -560,7 +560,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
         print(f"️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
         return
 
-    classification = await classify_message(text, message.chat_id)
+    classification = await classify_message(text, message.chat_id, bot=context.bot, file_id=file_id)
     category = classification['category']
     reason = classification['reason']
     print(f"🤖 ИИ: {category} | {reason}")
@@ -836,7 +836,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
             print(f"⚠️ Не удалось удалить пост пользователя {user_id} из канала: {e}")
         return
 
-    classification = await classify_message(text, message.chat_id)
+    classification = await classify_message(text, message.chat_id, bot=context.bot, file_id=file_id)
     category = classification['category']
 
     ok, ban_reason = await check_banned(text)

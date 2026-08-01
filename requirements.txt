@@ -1,14 +1,16 @@
-# === Ядро ===
+# === Telegram Bot ===
 python-telegram-bot[webhooks,job-queue]==21.3
-supabase==2.4.3
-python-dotenv==1.0.1
 
-# === Таймзоны ===
+# === База данных ===
+supabase==2.4.3
+
+# === Config ===
+python-dotenv==1.0.1
 pytz==2024.1
 
-# === Классификация (ОБЯЗАТЕЛЬНО раскомментировано, так как используется в classifier.py) ===
+# === AI ===
 groq==0.4.2
-
-# === Зависимости для стабильности (фиксируем версии, чтобы избежать конфликтов httpx/supabase на Render) ===
 httpx==0.27.0
+
+# === Webhook ===
 websockets==12.0
