@@ -171,7 +171,7 @@ async def check_banned(text: str) -> tuple:
             if item['keyword'].lower() in text.lower():
                 return (False, f"Запрещено: {item['content_type']} - {item['keyword']}")
     except Exception as e:
-        print(f"❌ Ошибка проверки banned: {e}")
+        print(f" Ошибка проверки banned: {e}")
     return (True, "OK")
 
 
@@ -236,7 +236,7 @@ def cleanup_stale_albums():
         if timer and not timer.done():
             timer.cancel()
         del album_cache[aid]
-        print(f"🧹 Очистка зависшего альбома: {aid}")
+        print(f" Очистка зависшего альбома: {aid}")
 
 
 class FakeMessage:
@@ -300,7 +300,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sender_chat = getattr(message, 'sender_chat', None)
 
     # ДЕТАЛЬНОЕ ЛОГИРОВАНИЕ
-    print(f" Входящее сообщение:")
+    print(f"📨 Входящее сообщение:")
     print(f"   chat_id: {chat_id}")
     print(f"   from_user: {user.id if user else 'None'} (@{user.username if user else 'N/A'})")
     print(f"   sender_chat: {sender_chat.id if sender_chat else 'None'}")
@@ -396,11 +396,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_album(chat_id, messages, user_id, username, context):
-    """Обработка альбома — отправляем ВСЕ фото ОДНИМ запросом через send_media_group."""
+    """Обработка альбома — пересылаем ВСЕ фото по очереди."""
     if not messages:
         return
 
-    print(f" Обработка альбома: {len(messages)} медиа")
+    print(f"📦 Обработка альбома: {len(messages)} медиа")
 
     first_msg = messages[0]
 
@@ -429,7 +429,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
 
     ok, ban_reason = await check_banned(combined_text)
     if not ok:
-        print(f" {ban_reason}")
+        print(f"❌ {ban_reason}")
         return
 
     phone = await extract_phone(combined_text)
@@ -438,46 +438,33 @@ async def handle_album(chat_id, messages, user_id, username, context):
         all_media[0][1] if all_media else None
     )
     if not ok:
-        print(f" {dup_reason}")
+        print(f"❌ {dup_reason}")
         return
 
-    # ОТПРАВЛЯЕМ ВСЕ МЕДИА ОДНИМ ЗАПРОСОМ
+    # ПЕРЕСЫЛАЕМ ВСЕ СООБЩЕНИЯ АЛЬБОМА ПО ОЧЕРЕДИ
     try:
-        media_group = []
-        for i, (media_type, file_id) in enumerate(all_media):
-            # ✅ caption передаётся СРАЗУ в конструктор
-            caption = combined_text[:1024] if (i == 0 and combined_text) else None
-            
-            if media_type == 'photo':
-                media = InputMediaPhoto(media=file_id, caption=caption)
-            elif media_type == 'video':
-                media = InputMediaVideo(media=file_id, caption=caption)
-            else:
-                continue
-            
-            media_group.append(media)
-
-        # Отправляем всю группу сразу
-        if media_group:
-            sent_messages = await context.bot.send_media_group(
+        forwarded_messages = []
+        for msg in messages:
+            forwarded = await context.bot.forward_message(
                 chat_id=TARGET_CHANNEL_ID,
-                media=media_group
+                from_chat_id=chat_id,
+                message_id=msg.message_id
             )
-            
-            print(f"✅ Отправлен альбом из {len(sent_messages)} фото в канал")
+            forwarded_messages.append(forwarded)
+            await asyncio.sleep(0.5)  # Небольшая пауза для корректной группировки
 
-            # Сохраняем в БД
-            main_media_type = all_media[0][0] if all_media else 'text'
-            main_file_id = all_media[0][1] if all_media else None
+        print(f"✅ Переслано {len(forwarded_messages)} сообщений из альбома")
 
-            fake_msg = FakeMessage(sent_messages[0].message_id, TARGET_CHANNEL_ID)
+        # Сохраняем в БД (используем первое пересланное сообщение)
+        main_media_type = all_media[0][0] if all_media else 'text'
+        main_file_id = all_media[0][1] if all_media else None
 
-            await save_post_to_db(
-                first_msg, fake_msg, user_id, username, phone,
-                combined_text, category, main_media_type, main_file_id
-            )
+        await save_post_to_db(
+            first_msg, forwarded_messages[0], user_id, username, phone,
+            combined_text, category, main_media_type, main_file_id
+        )
     except Exception as e:
-        print(f"❌ Ошибка отправки альбома: {e}")
+        print(f"❌ Ошибка пересылки альбома: {e}")
         import traceback
         traceback.print_exc()
 
@@ -495,7 +482,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
     classification = await classify_message(text, message.chat_id)
     category = classification['category']
     reason = classification['reason']
-    print(f"🤖 ИИ: {category} | {reason}")
+    print(f" ИИ: {category} | {reason}")
 
     ok, ban_reason = await check_banned(text)
     if not ok:
@@ -512,19 +499,19 @@ async def process_single_message(message, user_id, username, text, media_type, f
 
     if category in ['SERVICE', 'SEARCH']:
         try:
-            # ✅ ИСПОЛЬЗУЕМ copy_message для сохранения автора "Переслано от"
-            copied = await context.bot.copy_message(
+            # ✅ ПЕРЕСЫЛАЕМ сообщение (сохраняет "Переслано от" для всех типов)
+            forwarded = await context.bot.forward_message(
                 chat_id=TARGET_CHANNEL_ID,
                 from_chat_id=message.chat_id,
                 message_id=message.message_id
             )
             await save_post_to_db(
-                message, copied, user_id, username, phone,
+                message, forwarded, user_id, username, phone,
                 text, category, media_type, file_id
             )
-            print("✅ Скопировано в канал")
+            print("✅ Переслано в канал")
         except Exception as e:
-            print(f"❌ Ошибка копирования: {e}")
+            print(f"❌ Ошибка пересылки: {e}")
 
     else:
         keyboard = [
@@ -538,8 +525,8 @@ async def process_single_message(message, user_id, username, text, media_type, f
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
 
-        # ✅ ИСПОЛЬЗУЕМ copy_message для админа
-        copied = await context.bot.copy_message(
+        # ✅ ПЕРЕСЫЛАЕМ сообщение админу
+        forwarded = await context.bot.forward_message(
             chat_id=ADMIN_USER_ID,
             from_chat_id=message.chat_id,
             message_id=message.message_id
@@ -554,11 +541,11 @@ async def process_single_message(message, user_id, username, text, media_type, f
                 f"Пользователь: @{username or user_id}\n"
                 f"{'🌙 Ночное время' if night_mode else ''}"
             ),
-            reply_to_message_id=copied.message_id,
+            reply_to_message_id=forwarded.message_id,
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
-        print("⚠️ Отправлено админу на проверку")
+        print("️ Отправлено админу на проверку")
 
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -573,8 +560,8 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         chat_id = int(chat_id_str)
         msg_id = int(msg_id_str)
         try:
-            # ✅ ИСПОЛЬЗУЕМ copy_message вместо forward_message
-            await context.bot.copy_message(
+            # ✅ ПЕРЕСЫЛАЕМ сообщение в канал
+            await context.bot.forward_message(
                 chat_id=TARGET_CHANNEL_ID,
                 from_chat_id=chat_id,
                 message_id=msg_id
@@ -582,7 +569,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text("✅ <b>Одобрено и опубликовано в канале!</b>", parse_mode="HTML")
             print("✅ Админ одобрил и опубликовал")
         except Exception as e:
-            print(f"❌ Ошибка при одобрении: {e}")
+            print(f" Ошибка при одобрении: {e}")
             await query.edit_message_text(f"❌ Ошибка: {e}")
 
     elif action == 'reject':
@@ -592,9 +579,9 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
-            print(" Админ отклонил и удалил")
+            print("❌ Админ отклонил и удалил")
         except Exception as e:
-            print(f"️ Не удалось удалить сообщение: {e}")
+            print(f"⚠️ Не удалось удалить сообщение: {e}")
             await query.edit_message_text(f"⚠️ Не удалось удалить: {e}")
 
     elif action == 'work':
@@ -609,7 +596,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 username = msg.from_user.username if msg.from_user else None
                 text = msg.text or msg.caption or "[медиа]"
             except Exception as e:
-                print(f"⚠️ Не удалось получить исходное сообщение: {e}")
+                print(f"️ Не удалось получить исходное сообщение: {e}")
                 username = None
                 text = "[сообщение]"
 
@@ -624,7 +611,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
 
             await query.edit_message_text(
-                f" <b>Взято в работу!</b>\n"
+                f"🛠 <b>Взято в работу!</b>\n"
                 f"Пользователь @{username or user_id} заблокирован от автообработки на {WORK_LOCK_HOURS}ч.\n"
                 f"Если он пришлёт снова через {WORK_LOCK_HOURS}ч — бот обработает заново.",
                 parse_mode="HTML"
@@ -671,7 +658,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await message.delete()
         except Exception as e:
-            print(f"⚠️ Не удалось удалить пост пользователя {user_id} из канала: {e}")
+            print(f"️ Не удалось удалить пост пользователя {user_id} из канала: {e}")
         return
 
     classification = await classify_message(text, message.chat_id)
@@ -682,7 +669,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await message.delete()
         except Exception as e:
-            print(f"⚠️ Не удалось удалить запрещённый пост: {e}")
+            print(f"️ Не удалось удалить запрещённый пост: {e}")
         return
 
     phone = await extract_phone(text)
@@ -712,7 +699,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_USER_ID:
         return
     await update.message.reply_text(
-        "🤖 <b>Бот-админ Шабашка DNR активен.</b>\n\n"
+        " <b>Бот-админ Шабашка DNR активен.</b>\n\n"
         "Команды:\n"
         "/learn — обновить базу знаний канала\n"
         "/stats — статистика\n"
@@ -726,7 +713,7 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_USER_ID:
         return
 
-    msg = await update.message.reply_text(" Начинаю изучение канала и правил (это займёт ~20 секунд)...")
+    msg = await update.message.reply_text("🤖 Начинаю изучение канала и правил (это займёт ~20 секунд)...")
     knowledge = await learn_channel_knowledge(context.bot, SOURCE_CHAT_ID)
 
     await msg.edit_text(
