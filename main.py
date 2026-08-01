@@ -253,8 +253,8 @@ class FakeMessage:
 async def save_post_to_db(message, forwarded, user_id, username, phone, text, category, media_type, file_id):
     """Безопасное сохранение поста в Supabase."""
     post_data = {
-        'message_id': forwarded.message_id if forwarded else message.message_id,
-        'chat_id': message.chat_id if message else (forwarded.chat_id if forwarded else 0),
+        'message_id': forwarded.message_id if forwarded else (message.message_id if message else 0),
+        'chat_id': message.chat_id if message and hasattr(message, 'chat_id') else (forwarded.chat_id if forwarded and hasattr(forwarded, 'chat_id') else 0),
         'user_id': user_id,
         'username': (username or '').lower(),
         'phone': phone,
@@ -461,18 +461,21 @@ async def handle_album(chat_id, messages, user_id, username, context):
                 from_chat_id=chat_id,
                 message_ids=message_ids
             )
-            # forward_messages может вернуть tuple или один Message
+            # forward_messages возвращает MessageId (только message_id, без chat_id)
+            # Оборачиваем в FakeMessage чтобы save_post_to_db работала
             if isinstance(forwarded_messages, tuple):
-                forwarded_list = list(forwarded_messages)
+                fake_forwarded = FakeMessage(forwarded_messages[0].message_id, TARGET_CHANNEL_ID)
+                fwd_count = len(forwarded_messages)
             else:
-                forwarded_list = [forwarded_messages]
-            print(f"✅ Переслан альбом из {len(forwarded_list)} фото в канал (одним постом)")
+                fake_forwarded = FakeMessage(forwarded_messages.message_id, TARGET_CHANNEL_ID)
+                fwd_count = 1
+            print(f"✅ Переслан альбом из {fwd_count} фото в канал (одним постом)")
 
             main_media_type = all_media[0][0] if all_media else 'text'
             main_file_id = all_media[0][1] if all_media else None
 
             await save_post_to_db(
-                first_msg, forwarded_list[0], user_id, username, phone,
+                first_msg, fake_forwarded, user_id, username, phone,
                 combined_text, category, main_media_type, main_file_id
             )
         except Exception as e:
@@ -490,12 +493,9 @@ async def handle_album(chat_id, messages, user_id, username, context):
                 message_ids=message_ids
             )
             if isinstance(forwarded_to_admin, tuple):
-                admin_fwd_list = list(forwarded_to_admin)
+                first_admin_msg_id = forwarded_to_admin[0].message_id
             else:
-                admin_fwd_list = [forwarded_to_admin]
-
-            # Сохраняем ссылки на оригиналы для кнопок одобрения/отклонения
-            first_admin_msg_id = admin_fwd_list[0].message_id
+                first_admin_msg_id = forwarded_to_admin.message_id
             album_review_cache[first_admin_msg_id] = {
                 'originals': [(chat_id, msg.message_id) for msg in messages],
                 'user_id': user_id,
@@ -637,14 +637,15 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 from_chat_id=orig_chat,
                 message_ids=orig_ids
             )
+            # forward_messages возвращает MessageId — оборачиваем в FakeMessage
             if isinstance(forwarded, tuple):
-                fwd_list = list(forwarded)
+                fake_forwarded = FakeMessage(forwarded[0].message_id, TARGET_CHANNEL_ID)
             else:
-                fwd_list = [forwarded]
+                fake_forwarded = FakeMessage(forwarded.message_id, TARGET_CHANNEL_ID)
             main_mt = album_data['media'][0][0] if album_data['media'] else 'text'
             main_fid = album_data['media'][0][1] if album_data['media'] else None
             await save_post_to_db(
-                None, fwd_list[0], album_data['user_id'], album_data['username'],
+                None, fake_forwarded, album_data['user_id'], album_data['username'],
                 album_data['phone'], album_data['text'], album_data['category'],
                 main_mt, main_fid
             )
