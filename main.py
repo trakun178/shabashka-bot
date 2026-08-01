@@ -151,6 +151,19 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             if dup_phone.data:
                 return (False, "Дубликат по телефону")
 
+        # Проверка по file_id (для фото/видео без текста)
+        if file_id:
+            try:
+                dup_file = supabase.table('published_posts').select('id')\
+                    .eq('file_id', file_id)\
+                    .gte('published_at', today_start.isoformat())\
+                    .execute()
+                if dup_file.data:
+                    return (False, "Дубликат по медиафайлу")
+            except Exception:
+                pass  # колонки file_id может не быть
+
+        # Лимит: 1 SERVICE-пост в день на пользователя
         service_posts = supabase.table('published_posts').select('id')\
             .eq('user_id', user_id)\
             .eq('post_type', 'SERVICE')\
@@ -252,9 +265,10 @@ class FakeMessage:
 
 async def save_post_to_db(message, forwarded, user_id, username, phone, text, category, media_type, file_id):
     """Безопасное сохранение поста в Supabase."""
+    _msg = message or forwarded
     post_data = {
-        'message_id': forwarded.message_id if forwarded else (message.message_id if message else 0),
-        'chat_id': message.chat_id if message and hasattr(message, 'chat_id') else (forwarded.chat_id if forwarded and hasattr(forwarded, 'chat_id') else 0),
+        'message_id': _msg.message_id if _msg else 0,
+        'chat_id': _msg.chat_id if _msg and hasattr(_msg, 'chat_id') else 0,
         'user_id': user_id,
         'username': (username or '').lower(),
         'phone': phone,
@@ -587,7 +601,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
                 InlineKeyboardButton("❌ Отклонить", callback_data=f"reject_{message.chat_id}_{message.message_id}")
             ],
             [
-                InlineKeyboardButton(" Беру в работу", callback_data=f"work_{user_id:x}_{message.chat_id:x}_{message.message_id:x}")
+                InlineKeyboardButton("🛠 Беру в работу", callback_data=f"work_{user_id:x}_{message.chat_id:x}_{message.message_id:x}")
             ]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
@@ -598,6 +612,15 @@ async def process_single_message(message, user_id, username, text, media_type, f
             from_chat_id=message.chat_id,
             message_id=message.message_id
         )
+
+        # Сохраняем отправленный на модерацию пост в БД (с типом PENDING)
+        try:
+            await save_post_to_db(
+                message, None, user_id, username, phone,
+                text, 'PENDING', media_type, file_id
+            )
+        except Exception as db_err:
+            print(f"⚠️ Ошибка сохранения модерации в БД: {db_err}")
 
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
@@ -685,11 +708,25 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         msg_id = int(parts[2])
         try:
             # ✅ ПЕРЕСЫЛАЕМ сообщение в канал
-            await context.bot.forward_message(
+            forwarded = await context.bot.forward_message(
                 chat_id=TARGET_CHANNEL_ID,
                 from_chat_id=chat_id,
                 message_id=msg_id
             )
+            # Сохраняем в БД для проверки дубликатов
+            try:
+                orig_msg = await context.bot.get_message(chat_id=chat_id, message_id=msg_id)
+                text, media_type, file_id = get_message_content(orig_msg)
+                user = orig_msg.from_user
+                phone = await extract_phone(text)
+                await save_post_to_db(
+                    orig_msg, forwarded,
+                    user.id if user else 0,
+                    user.username if user else None,
+                    phone, text, 'SERVICE', media_type, file_id
+                )
+            except Exception as db_err:
+                print(f"⚠️ Ошибка сохранения в БД при одобрении: {db_err}")
             await query.edit_message_text("✅ <b>Одобрено и опубликовано в канале!</b>", parse_mode="HTML")
             print("✅ Админ одобрил и опубликовал")
         except Exception as e:
@@ -701,6 +738,20 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         chat_id = int(parts[1])
         msg_id = int(parts[2])
         try:
+            # Сохраняем отклонённый пост в БД (чтобы не пропустили дубль при перепосте)
+            try:
+                orig_msg = await context.bot.get_message(chat_id=chat_id, message_id=msg_id)
+                text, media_type, file_id = get_message_content(orig_msg)
+                user = orig_msg.from_user
+                phone = await extract_phone(text)
+                await save_post_to_db(
+                    orig_msg, None,
+                    user.id if user else 0,
+                    user.username if user else None,
+                    phone, text, 'REJECTED', media_type, file_id
+                )
+            except Exception as db_err:
+                print(f"⚠️ Ошибка сохранения отклонённого в БД: {db_err}")
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
             print("❌ Админ отклонил и удалил")
@@ -805,12 +856,13 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
             print(f"️ Не удалось удалить дубликат: {e}")
         return
 
-    if category in ['SERVICE', 'SEARCH']:
-        await save_post_to_db(
-            message, message, user_id, username, phone,
-            text, category, media_type, file_id
-        )
-    else:
+    # Сохраняем ЛЮБОЙ пост из канала в БД для проверки дубликатов
+    await save_post_to_db(
+        message, message, user_id, username, phone,
+        text, category, media_type, file_id
+    )
+
+    if category not in ['SERVICE', 'SEARCH']:
         try:
             await message.delete()
         except Exception as e:
