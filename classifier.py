@@ -196,13 +196,23 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
                 }
 
     # Если есть фото и бот — пробуем Gemini Vision
+    print(f"🔍 classify_message: file_id={file_id is not None}, bot={bot is not None}, gemini_key={'YES' if GEMINI_API_KEY else 'NO'}")
     if file_id and bot and GEMINI_API_KEY:
+        print(f"📥 Скачиваем фото для Gemini... file_id={file_id[:20]}...")
         img_bytes = await _download_file(file_id, bot)
         if img_bytes:
+            print(f"✅ Фото скачано: {len(img_bytes)} байт, отправляем в Gemini")
             gemini_result = await _classify_with_gemini(message_text, [img_bytes], chat_id)
             if gemini_result:
                 print(f"🤖 Gemini: {gemini_result['category']} | {gemini_result['reason']}")
                 return gemini_result
+        else:
+            print(f"⚠️ Не удалось скачать фото")
+    else:
+        if not file_id:
+            print(f"🔍 Нет file_id — используем Groq")
+        elif not GEMINI_API_KEY:
+            print(f"🔍 GEMINI_API_KEY пустой — используем Groq")
 
     # Fallback: Groq (только текст)
     if not message_text:
