@@ -12,6 +12,7 @@ from knowledge import get_channel_knowledge
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 ADMIN_ID = int(os.getenv('ADMIN_USER_ID') or '0')
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
+ZHIPU_API_KEY = os.getenv('ZHIPU_API_KEY', '')
 
 # Регулярка для поиска ссылок
 URL_PATTERN = re.compile(
@@ -125,7 +126,66 @@ def _parse_json_response(text: str) -> dict | None:
 
 
 # ============================================================
-# 1) Gemini Vision (основной для фото, бесплатный, хороший)
+# 1) Zhipu AI (GLM-4V) - ОСНОВНОЙ ДЛЯ ФОТО
+# ============================================================
+
+async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
+    """Классификация фото через Zhipu AI (GLM-4V)."""
+    if not ZHIPU_API_KEY:
+        return None
+
+    knowledge = await get_channel_knowledge(chat_id)
+    prompt = _build_vision_prompt(knowledge, message_text)
+
+    # Формируем контент в формате OpenAI
+    content = [{"type": "text", "text": prompt}]
+    for img_bytes in images:
+        b64 = base64.b64encode(img_bytes).decode('utf-8')
+        content.append({
+            "type": "image_url",
+            "image_url": {
+                "url": f"data:image/jpeg;base64,{b64}"
+            }
+        })
+
+    url = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {ZHIPU_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "model": "glm-4v-flash",  # Бесплатная и очень быстрая модель зрения
+        "messages": [{"role": "user", "content": content}],
+        "temperature": 0.2,
+        "max_tokens": 200
+    }
+
+    try:
+        print(f"🔍 Zhipu AI Vision попытка (фото {len(images)} шт)...")
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            
+            if resp.status_code == 429:
+                print("⚠️ Zhipu AI: Слишком много запросов (429)")
+                return None
+                
+            resp.raise_for_status()
+            data = resp.json()
+            text = data["choices"][0]["message"]["content"]
+            print(f"📩 Zhipu ответил: {text[:100]}")
+            
+            result = _parse_json_response(text)
+            return result
+            
+    except Exception as e:
+        print(f"❌ Zhipu AI Vision ошибка: {e}")
+        if bot:
+            await _notify_admin(bot, f"⚠️ <b>Zhipu AI Vision ошибка</b>: {str(e)[:100]}")
+        return None
+
+
+# ============================================================
+# 2) Gemini Vision (Фолбэк для фото)
 # ============================================================
 
 async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
@@ -191,9 +251,8 @@ async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id:
 
 
 # ============================================================
-# 2) Groq Text (финальный фолбэк, без фото)
+# 3) Groq Text (финальный фолбэк, без фото)
 # ============================================================
-
 
 async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) -> dict:
     """Классификация через Groq (только текст, финальный fallback)."""
@@ -250,17 +309,27 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 # ============================================================
 
 async def _classify_image(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
-    """Классификация фото через Gemini Vision. Фолбэк — None (перейдёт на текст)."""
+    """Классификация фото. Цепочка: Zhipu -> Gemini -> None"""
+    
+    # 1. Пробуем Zhipu AI (GLM-4V)
+    result = await _classify_with_zhipu(message_text, images, chat_id, bot=bot)
+    if result:
+        print(f"🤖 Zhipu Vision: {result['category']} | {result['reason']}")
+        return result
+        
+    # 2. Фолбэк: Пробуем Gemini
     result = await _classify_with_gemini(message_text, images, chat_id, bot=bot)
     if result:
         print(f"🤖 Gemini Vision: {result['category']} | {result['reason']}")
-    return result
+        return result
+        
+    return None
 
 
 async def classify_message(message_text: str, chat_id: int, bot=None, file_id: str = None) -> dict:
     """
     Классификация сообщения.
-    Если есть фото — Gemini → Groq Vision → Groq Text.
+    Если есть фото — Zhipu -> Gemini -> Groq Text.
     Если нет — быстрые проверки + Groq текст.
     """
     # Быстрая проверка: ссылки → COMMERCIAL
@@ -280,16 +349,16 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
                     "reason": f"Обнаружено коммерческое слово: {word}"
                 }
 
-    # Если есть фото — Gemini Vision
+    # Если есть фото — Zhipu Vision -> Gemini Vision
     if file_id and bot:
-        print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем Gemini Vision")
+        print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем Vision API")
         img_bytes = await _download_file(file_id, bot)
         if img_bytes:
             compressed = _compress_image(img_bytes)
             result = await _classify_image(message_text, [compressed], chat_id, bot=bot)
             if result:
                 return result
-            print(f"⚠️ Gemini не ответил, используем текст")
+            print(f"⚠️ Vision API не ответил, используем текст")
         else:
             print(f"❌ Не удалось скачать фото, используем текст")
             await _notify_admin(bot, f"\u26a0\ufe0f <b>Не удалось скачать фото</b> — классификация по тексту")
@@ -302,7 +371,7 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
 async def classify_album(combined_text: str, messages: list, chat_id: int, bot) -> dict:
     """
     Классификация альбома — 1 фото через vision.
-    Gemini → Groq Vision → текст.
+    Zhipu -> Gemini -> текст.
     """
     # Быстрая проверка: ссылки → COMMERCIAL
     if combined_text and URL_PATTERN.search(combined_text):
@@ -321,20 +390,20 @@ async def classify_album(combined_text: str, messages: list, chat_id: int, bot) 
                     "reason": f"Обнаружено коммерческое слово: {word}"
                 }
 
-    # Gemini Vision — 1 фото из альбома
+    # Vision API — 1 фото из альбома
     if bot:
         for msg in messages:
             photo = getattr(msg, 'photo', None)
             if photo:
                 fid = photo[-1].file_id
-                print(f"📷 Альбом: пробуем Gemini Vision для фото {fid[:20]}...")
+                print(f"📷 Альбом: пробуем Vision API для фото {fid[:20]}...")
                 img_bytes = await _download_file(fid, bot)
                 if img_bytes:
                     compressed = _compress_image(img_bytes)
                     result = await _classify_image(combined_text, [compressed], chat_id, bot=bot)
                     if result:
                         return result
-                    print(f"⚠️ Gemini не ответил на альбом, используем текст")
+                    print(f"⚠️ Vision API не ответил на альбом, используем текст")
                 else:
                     print(f"❌ Не удалось скачать фото из альбома")
                 break
