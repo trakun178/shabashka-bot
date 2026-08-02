@@ -24,7 +24,7 @@ COMMERCIAL_KEYWORDS = ["продам", "куплю", "сдам", "сдаю", "а
 # Кэш для файла_id → bytes (чтобы не скачивать дважды)
 _file_cache = {}
 
-MAX_IMAGE_SIZE = 800  # максимальная сторона фото в пикселях
+MAX_IMAGE_SIZE = 512  # максимальная сторона фото в пикселях
 
 
 async def _download_file(file_id: str, bot) -> bytes | None:
@@ -59,9 +59,9 @@ def _compress_image(img_bytes: bytes) -> bytes:
         # Ресайзим если больше MAX_IMAGE_SIZE
         if max(img.size) > MAX_IMAGE_SIZE:
             img.thumbnail((MAX_IMAGE_SIZE, MAX_IMAGE_SIZE), Image.LANCZOS)
-        # Сжимаем в JPEG с качеством 85
+        # Сжимаем в JPEG с качеством 70
         buf = io.BytesIO()
-        img.save(buf, format='JPEG', quality=85)
+        img.save(buf, format='JPEG', quality=70)
         result = buf.getvalue()
         print(f"📸 Фото сжато: {len(img_bytes)} → {len(result)} байт")
         return result
@@ -129,7 +129,7 @@ async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id:
                     }
                 )
                 if resp.status_code == 429:
-                    wait = 2 ** (attempt + 1)  # 2, 4, 8 сек
+                    wait = (attempt + 1) * 5  # 5, 10, 15 сек
                     print(f"⚠️ Gemini rate limit, ждём {wait}с... (попытка {attempt + 1}/3)")
                     await asyncio.sleep(wait)
                     continue
@@ -143,7 +143,7 @@ async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id:
                 }
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
-                wait = 2 ** (attempt + 1)
+                wait = (attempt + 1) * 5
                 print(f"⚠️ Gemini rate limit, ждём {wait}с... (попытка {attempt + 1}/3)")
                 await asyncio.sleep(wait)
                 continue
