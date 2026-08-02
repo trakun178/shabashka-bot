@@ -223,7 +223,7 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 {{"category": "SERVICE|SEARCH|COMMERCIAL|OTHER", "reason": "краткое объяснение"}}
     """
     try:
-        print(f"🔍 Groq Text (llama-3.3-70b)...
+        print(f"🔍 Groq Text (llama-3.3-70b)...")
         response = await asyncio.to_thread(
             groq_client.chat.completions.create,
             model="llama-3.3-70b-versatile",
