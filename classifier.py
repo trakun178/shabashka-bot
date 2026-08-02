@@ -148,7 +148,7 @@ async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id:
         })
     parts.append({"text": prompt})
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key={GEMINI_API_KEY}"
     payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {
