@@ -124,7 +124,7 @@ async def _classify_with_groq_vision(message_text: str, images: list[bytes], cha
         # Запускаем sync-клиент Groq в отдельном потоке чтобы не блокировать event loop
         response = await asyncio.to_thread(
             groq_client.chat.completions.create,
-            model="llama-3.2-11b-vision-preview",
+            model="meta-llama/llama-4-scout-17b-16e-instruct",
             messages=[
                 {"role": "system", "content": "Ты — модератор. Отвечай только валидным JSON."},
                 {"role": "user", "content": content}
