@@ -11,6 +11,7 @@ from knowledge import get_channel_knowledge
 
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 ADMIN_ID = int(os.getenv('ADMIN_USER_ID') or '0')
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
 
 # Регулярка для поиска ссылок
 URL_PATTERN = re.compile(
@@ -34,7 +35,7 @@ async def _notify_admin(bot, text: str):
     try:
         await bot.send_message(chat_id=ADMIN_ID, text=text, parse_mode="HTML")
     except Exception:
-        pass  # не ломаемся если не удалось отправить
+        pass
 
 
 async def _download_file(file_id: str, bot) -> bytes | None:
@@ -105,8 +106,96 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 {{"category": "SERVICE|SEARCH|COMMERCIAL|OTHER", "reason": "краткое объяснение"}}"""
 
 
+def _parse_json_response(text: str) -> dict | None:
+    """Извлекает JSON из ответа модели."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else text[3:]
+        if text.endswith("```"):
+            text = text[:-3]
+        text = text.strip()
+    try:
+        parsed = json.loads(text)
+        return {
+            "category": parsed.get("category", "OTHER"),
+            "reason": parsed.get("reason", "")
+        }
+    except json.JSONDecodeError:
+        return None
+
+
+# ============================================================
+# 1) Gemini Vision (основной для фото, бесплатный, хороший)
+# ============================================================
+
+async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
+    """Классификация через Gemini Flash Vision (REST API, httpx)."""
+    if not GEMINI_API_KEY:
+        return None
+
+    knowledge = await get_channel_knowledge(chat_id)
+    prompt = _build_vision_prompt(knowledge, message_text)
+
+    # Строим parts для Gemini API
+    parts = []
+    for img_bytes in images:
+        b64 = base64.b64encode(img_bytes).decode('utf-8')
+        parts.append({
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": b64
+            }
+        })
+    parts.append({"text": prompt})
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 200,
+            "responseMimeType": "application/json"
+        }
+    }
+
+    for attempt, delay in enumerate([0, 5, 10], 1):
+        try:
+            print(f"🔍 Gemini Vision попытка {attempt} (фото {len(images)} шт, ~{sum(len(i) for i in images)} байт)...")
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 429:
+                    print(f"⚠️ Gemini 429, ждём {delay}с...")
+                    await asyncio.sleep(delay)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                print(f"📩 Gemini ответил: {text[:100]}")
+                result = _parse_json_response(text)
+                if result:
+                    return result
+                return None
+        except httpx.HTTPStatusError as e:
+            print(f"❌ Gemini HTTP {e.response.status_code}: {e.response.text[:200]}")
+            if e.response.status_code == 429:
+                await asyncio.sleep(delay)
+                continue
+            await _notify_admin(bot, f"\u26a0\ufe0f <b>Gemini Vision HTTP {e.response.status_code}</b>")
+            return None
+        except Exception as e:
+            print(f"❌ Gemini Vision ошибка: {e}")
+            return None
+
+    print(f"❌ Gemini исчерпал 3 попытки")
+    return None
+
+
+# ============================================================
+# 2) Groq Vision (фолбэк если Gemini упал)
+# ============================================================
+
 async def _classify_with_groq_vision(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
-    """Классификация через Groq Vision (llama-3.2-11b-vision)."""
+    """Классификация через Groq Vision (Llama 4 Scout)."""
     knowledge = await get_channel_knowledge(chat_id)
     prompt = _build_vision_prompt(knowledge, message_text)
 
@@ -120,8 +209,7 @@ async def _classify_with_groq_vision(message_text: str, images: list[bytes], cha
     content.append({"type": "text", "text": prompt})
 
     try:
-        print(f"🔍 Вызываю Groq Vision (фото {len(images)} шт, ~{sum(len(i) for i in images)} байт)...")
-        # Запускаем sync-клиент Groq в отдельном потоке чтобы не блокировать event loop
+        print(f"🔍 Groq Vision: llama-4-scout (фото {len(images)} шт)...")
         response = await asyncio.to_thread(
             groq_client.chat.completions.create,
             model="meta-llama/llama-4-scout-17b-16e-instruct",
@@ -134,23 +222,19 @@ async def _classify_with_groq_vision(message_text: str, images: list[bytes], cha
         )
         text = response.choices[0].message.content
         print(f"📩 Groq Vision ответил: {text[:100]}")
-        # Извлекаем JSON из ответа (модель может обернуть в ```json ... ```)
-        text = text.strip()
-        if text.startswith("```"):
-            text = text.split("\n", 1)[1] if "\n" in text else text[3:]
-            if text.endswith("```"):
-                text = text[:-3]
-            text = text.strip()
-        parsed = json.loads(text)
-        return {
-            "category": parsed.get("category", "OTHER"),
-            "reason": parsed.get("reason", "")
-        }
+        result = _parse_json_response(text)
+        if result:
+            return result
+        return None
     except Exception as e:
         print(f"❌ Groq Vision ошибка: {e}")
         await _notify_admin(bot, f"\u26a0\ufe0f <b>Groq Vision ошибка:</b> {e}")
         return None
 
+
+# ============================================================
+# 3) Groq Text (финальный фолбэк, без фото)
+# ============================================================
 
 async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) -> dict:
     """Классификация через Groq (только текст, fallback)."""
@@ -180,7 +264,7 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 {{"category": "SERVICE|SEARCH|COMMERCIAL|OTHER", "reason": "краткое объяснение"}}
     """
     try:
-        print(f"🔍 Вызываю Groq Text (llama-3.3-70b)...")
+        print(f"🔍 Groq Text (llama-3.3-70b)...")
         response = await asyncio.to_thread(
             groq_client.chat.completions.create,
             model="llama-3.3-70b-versatile",
@@ -192,20 +276,42 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
             response_format={"type": "json_object"}
         )
         result = json.loads(response.choices[0].message.content)
-        print(f"📩 Groq Text ответил: {result.get('category')} | {result.get('reason', '')[:60]}")
+        print(f"📩 Groq Text: {result.get('category')} | {result.get('reason', '')[:60]}")
         return {
             "category": result.get("category", "OTHER"),
             "reason": result.get("reason", "")
         }
     except Exception as e:
-        print(f"❌ Ошибка классификации Groq Text: {e}")
+        print(f"❌ Groq Text ошибка: {e}")
         return {"category": "OTHER", "reason": f"Ошибка ИИ: {e}"}
+
+
+# ============================================================
+# Главные функции классификации
+# ============================================================
+
+async def _classify_image(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
+    """Цепочка vision-классификации: Gemini → Groq Vision → None."""
+    # 1) Gemini Flash (основной, бесплатный, лучшее качество фото)
+    result = await _classify_with_gemini(message_text, images, chat_id, bot=bot)
+    if result:
+        print(f"🤖 Gemini Vision: {result['category']} | {result['reason']}")
+        return result
+
+    # 2) Groq Llama 4 Scout (фолбэк, нужен доступ в консоли)
+    result = await _classify_with_groq_vision(message_text, images, chat_id, bot=bot)
+    if result:
+        print(f"🤖 Groq Vision: {result['category']} | {result['reason']}")
+        return result
+
+    return None
 
 
 async def classify_message(message_text: str, chat_id: int, bot=None, file_id: str = None) -> dict:
     """
-    Классифицирует сообщение.
-    Если есть фото — Groq Vision. Если нет — быстрые проверки + Groq текст.
+    Классификация сообщения.
+    Если есть фото — Gemini → Groq Vision → Groq Text.
+    Если нет — быстрые проверки + Groq текст.
     """
     # Быстрая проверка: ссылки → COMMERCIAL
     if message_text and URL_PATTERN.search(message_text):
@@ -224,30 +330,29 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
                     "reason": f"Обнаружено коммерческое слово: {word}"
                 }
 
-    # Если есть фото — Groq Vision
+    # Если есть фото — пробуем vision-модели
     if file_id and bot:
-        print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем Groq Vision")
+        print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем vision")
         img_bytes = await _download_file(file_id, bot)
         if img_bytes:
             compressed = _compress_image(img_bytes)
-            result = await _classify_with_groq_vision(message_text, [compressed], chat_id, bot=bot)
+            result = await _classify_image(message_text, [compressed], chat_id, bot=bot)
             if result:
-                print(f"\U0001f916 Groq Vision: {result['category']} | {result['reason']}")
                 return result
-            print(f"⚠️ Groq Vision не ответил, используем текст")
+            print(f"⚠️ Vision не ответил ни одна модель, используем текст")
         else:
             print(f"❌ Не удалось скачать фото, используем текст")
-            await _notify_admin(bot, f"\u26a0\ufe0f <b>Не удалось скачать фото</b> (file_id={file_id[:15]}...) — классификация по тексту")
+            await _notify_admin(bot, f"\u26a0\ufe0f <b>Не удалось скачать фото</b> — классификация по тексту")
 
-    # Fallback: Groq текст
+    # Финальный fallback: Groq текст
     text = message_text or "(фото без текста)"
     return await _classify_with_groq_text(text, chat_id, bot=bot)
 
 
 async def classify_album(combined_text: str, messages: list, chat_id: int, bot) -> dict:
     """
-    Классифицирует альбом — 1 фото через Groq Vision.
-    Fallback на текст если не получилось.
+    Классификация альбома — 1 фото через vision.
+    Gemini → Groq Vision → текст.
     """
     # Быстрая проверка: ссылки → COMMERCIAL
     if combined_text and URL_PATTERN.search(combined_text):
@@ -266,25 +371,24 @@ async def classify_album(combined_text: str, messages: list, chat_id: int, bot) 
                     "reason": f"Обнаружено коммерческое слово: {word}"
                 }
 
-    # Groq Vision — 1 фото из альбома
+    # Vision — 1 фото из альбома
     if bot:
         for msg in messages:
             photo = getattr(msg, 'photo', None)
             if photo:
                 fid = photo[-1].file_id
-                print(f"📷 Альбом: пробуем Groq Vision для фото {fid[:20]}...")
+                print(f"📷 Альбом: пробуем vision для фото {fid[:20]}...")
                 img_bytes = await _download_file(fid, bot)
                 if img_bytes:
                     compressed = _compress_image(img_bytes)
-                    result = await _classify_with_groq_vision(combined_text, [compressed], chat_id, bot=bot)
+                    result = await _classify_image(combined_text, [compressed], chat_id, bot=bot)
                     if result:
-                        print(f"\U0001f916 Groq Vision (альбом): {result['category']} | {result['reason']}")
                         return result
-                    print(f"⚠️ Groq Vision не ответил на альбом, используем текст")
+                    print(f"⚠️ Vision не ответил на альбом, используем текст")
                 else:
                     print(f"❌ Не удалось скачать фото из альбома")
                 break
 
-    # Fallback: текст
+    # Финальный fallback: текст
     text = combined_text or "(фото без текста)"
     return await _classify_with_groq_text(text, chat_id, bot=bot)
