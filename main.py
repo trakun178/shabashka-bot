@@ -65,6 +65,9 @@ ALBUM_CACHE_TTL = 90  # секунд
 # value = {"originals": [(chat_id, msg_id), ...], "user_id": ..., ...}
 album_review_cache = {}
 
+# Кеш для модерации одиночных сообщений: key = (chat_id, msg_id)
+single_review_cache = {}
+
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
 
@@ -613,6 +616,19 @@ async def process_single_message(message, user_id, username, text, media_type, f
             message_id=message.message_id
         )
 
+        # Сохраняем данные для кнопки одобрения (без get_message)
+        cache_key = f"{message.chat_id}_{message.message_id}"
+        single_review_cache[cache_key] = {
+            'chat_id': message.chat_id,
+            'msg_id': message.message_id,
+            'user_id': user_id,
+            'username': username,
+            'phone': phone,
+            'text': text,
+            'media_type': media_type,
+            'file_id': file_id,
+        }
+
         # Сохраняем отправленный на модерацию пост в БД (с типом PENDING)
         try:
             await save_post_to_db(
@@ -703,9 +719,15 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(f"⚠️ Ошибка: {e}")
 
     elif data.startswith('approve_'):
-        parts = data.split("_")
-        chat_id = int(parts[1])
-        msg_id = int(parts[2])
+        cache_key = data[len('approve_'):]  # "chat_id_msg_id"
+        cached = single_review_cache.pop(cache_key, None)
+        if cached:
+            chat_id = cached['chat_id']
+            msg_id = cached['msg_id']
+        else:
+            parts = data.split("_")
+            chat_id = int(parts[1])
+            msg_id = int(parts[2])
         try:
             # ✅ ПЕРЕСЫЛАЕМ сообщение в канал
             forwarded = await context.bot.forward_message(
@@ -713,20 +735,17 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 from_chat_id=chat_id,
                 message_id=msg_id
             )
-            # Сохраняем в БД для проверки дубликатов
-            try:
-                orig_msg = await context.bot.get_message(chat_id=chat_id, message_id=msg_id)
-                text, media_type, file_id = get_message_content(orig_msg)
-                user = orig_msg.from_user
-                phone = await extract_phone(text)
-                await save_post_to_db(
-                    orig_msg, forwarded,
-                    user.id if user else 0,
-                    user.username if user else None,
-                    phone, text, 'SERVICE', media_type, file_id
-                )
-            except Exception as db_err:
-                print(f"⚠️ Ошибка сохранения в БД при одобрении: {db_err}")
+            # Сохраняем в БД (используем кэш, без get_message)
+            if cached:
+                try:
+                    await save_post_to_db(
+                        None, forwarded,
+                        cached['user_id'], cached['username'],
+                        cached['phone'], cached['text'], 'SERVICE',
+                        cached['media_type'], cached['file_id']
+                    )
+                except Exception as db_err:
+                    print(f"⚠️ Ошибка сохранения в БД при одобрении: {db_err}")
             await query.edit_message_text("✅ <b>Одобрено и опубликовано в канале!</b>", parse_mode="HTML")
             print("✅ Админ одобрил и опубликовал")
         except Exception as e:
@@ -734,24 +753,27 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(f"❌ Ошибка: {e}")
 
     elif data.startswith('reject_'):
-        parts = data.split("_")
-        chat_id = int(parts[1])
-        msg_id = int(parts[2])
+        cache_key = data[len('reject_'):]  # "chat_id_msg_id"
+        cached = single_review_cache.pop(cache_key, None)
+        if cached:
+            chat_id = cached['chat_id']
+            msg_id = cached['msg_id']
+        else:
+            parts = data.split("_")
+            chat_id = int(parts[1])
+            msg_id = int(parts[2])
         try:
-            # Сохраняем отклонённый пост в БД (чтобы не пропустили дубль при перепосте)
-            try:
-                orig_msg = await context.bot.get_message(chat_id=chat_id, message_id=msg_id)
-                text, media_type, file_id = get_message_content(orig_msg)
-                user = orig_msg.from_user
-                phone = await extract_phone(text)
-                await save_post_to_db(
-                    orig_msg, None,
-                    user.id if user else 0,
-                    user.username if user else None,
-                    phone, text, 'REJECTED', media_type, file_id
-                )
-            except Exception as db_err:
-                print(f"⚠️ Ошибка сохранения отклонённого в БД: {db_err}")
+            # Сохраняем отклонённый в БД из кэша (без get_message)
+            if cached:
+                try:
+                    await save_post_to_db(
+                        None, None,
+                        cached['user_id'], cached['username'],
+                        cached['phone'], cached['text'], 'REJECTED',
+                        cached['media_type'], cached['file_id']
+                    )
+                except Exception as db_err:
+                    print(f"⚠️ Ошибка сохранения отклонённого в БД: {db_err}")
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
             await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
             print("❌ Админ отклонил и удалил")
