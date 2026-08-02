@@ -169,7 +169,14 @@ async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: 
                 print("⚠️ Zhipu AI: Слишком много запросов (429)")
                 return None
                 
-            resp.raise_for_status()
+            # ДЕТАЛЬНОЕ ЛОГИРОВАНИЕ ОШИБОК
+            if resp.status_code != 200:
+                error_text = resp.text
+                print(f"❌ Zhipu AI HTTP {resp.status_code}: {error_text}")
+                if bot:
+                    await _notify_admin(bot, f"⚠️ <b>Zhipu AI HTTP {resp.status_code}</b>:\n<code>{error_text[:300]}</code>")
+                return None
+                
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
             print(f"📩 Zhipu ответил: {text[:100]}")
@@ -179,8 +186,6 @@ async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: 
             
     except Exception as e:
         print(f"❌ Zhipu AI Vision ошибка: {e}")
-        if bot:
-            await _notify_admin(bot, f"⚠️ <b>Zhipu AI Vision ошибка</b>: {str(e)[:100]}")
         return None
 
 
