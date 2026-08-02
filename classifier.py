@@ -52,7 +52,7 @@ async def _download_file(file_id: str, bot) -> bytes | None:
         url = file.file_path
         if not url.startswith('http'):
             url = f"https://api.telegram.org/file/bot{os.getenv('BOT_TOKEN')}/{url}"
-        async with httpx.AsyncClient(timeout=20) as client:
+        async with httpx.AsyncClient(timeout=60) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = resp.content
