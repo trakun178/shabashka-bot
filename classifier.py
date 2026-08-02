@@ -3,12 +3,14 @@ import re
 import json
 import base64
 import io
+import asyncio
 import httpx
 from PIL import Image
 from groq import Groq
 from knowledge import get_channel_knowledge
 
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+ADMIN_ID = int(os.getenv('ADMIN_USER_ID') or '0')
 
 # Регулярка для поиска ссылок
 URL_PATTERN = re.compile(
@@ -25,25 +27,39 @@ _file_cache = {}
 MAX_IMAGE_SIZE = 512
 
 
+async def _notify_admin(bot, text: str):
+    """Отправляет уведомление админу в Telegram."""
+    if not bot or not ADMIN_ID:
+        return
+    try:
+        await bot.send_message(chat_id=ADMIN_ID, text=text, parse_mode="HTML")
+    except Exception:
+        pass  # не ломаемся если не удалось отправить
+
+
 async def _download_file(file_id: str, bot) -> bytes | None:
     """Скачивает файл из Telegram по file_id, с кэшированием."""
     if file_id in _file_cache:
+        print(f"📁 Файл из кэша: {file_id[:20]}...")
         return _file_cache[file_id]
     try:
+        print(f"📥 Скачиваю файл {file_id[:20]}...")
         file = await bot.get_file(file_id)
         if not file.file_path:
+            print(f"⚠️ Нет file_path для {file_id[:20]}")
             return None
         url = file.file_path
         if not url.startswith('http'):
             url = f"https://api.telegram.org/file/bot{os.getenv('BOT_TOKEN')}/{url}"
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with httpx.AsyncClient(timeout=20) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = resp.content
             _file_cache[file_id] = data
+            print(f"✅ Скачано: {len(data)} байт")
             return data
     except Exception as e:
-        print(f"⚠️ Не удалось скачать файл: {e}")
+        print(f"❌ Ошибка скачивания файла: {e}")
         return None
 
 
@@ -89,7 +105,7 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 {{"category": "SERVICE|SEARCH|COMMERCIAL|OTHER", "reason": "краткое объяснение"}}"""
 
 
-async def _classify_with_groq_vision(message_text: str, images: list[bytes], chat_id: int) -> dict | None:
+async def _classify_with_groq_vision(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
     """Классификация через Groq Vision (llama-3.2-11b-vision)."""
     knowledge = await get_channel_knowledge(chat_id)
     prompt = _build_vision_prompt(knowledge, message_text)
@@ -104,7 +120,10 @@ async def _classify_with_groq_vision(message_text: str, images: list[bytes], cha
     content.append({"type": "text", "text": prompt})
 
     try:
-        response = groq_client.chat.completions.create(
+        print(f"🔍 Вызываю Groq Vision (фото {len(images)} шт, ~{sum(len(i) for i in images)} байт)...")
+        # Запускаем sync-клиент Groq в отдельном потоке чтобы не блокировать event loop
+        response = await asyncio.to_thread(
+            groq_client.chat.completions.create,
             model="llama-3.2-11b-vision-preview",
             messages=[
                 {"role": "system", "content": "Ты — модератор. Отвечай только валидным JSON."},
@@ -114,6 +133,7 @@ async def _classify_with_groq_vision(message_text: str, images: list[bytes], cha
             max_tokens=200,
         )
         text = response.choices[0].message.content
+        print(f"📩 Groq Vision ответил: {text[:100]}")
         # Извлекаем JSON из ответа (модель может обернуть в ```json ... ```)
         text = text.strip()
         if text.startswith("```"):
@@ -127,11 +147,12 @@ async def _classify_with_groq_vision(message_text: str, images: list[bytes], cha
             "reason": parsed.get("reason", "")
         }
     except Exception as e:
-        print(f"⚠️ Groq Vision ошибка: {e}")
+        print(f"❌ Groq Vision ошибка: {e}")
+        await _notify_admin(bot, f"\u26a0\ufe0f <b>Groq Vision ошибка:</b> {e}")
         return None
 
 
-async def _classify_with_groq_text(message_text: str, chat_id: int) -> dict:
+async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) -> dict:
     """Классификация через Groq (только текст, fallback)."""
     knowledge = await get_channel_knowledge(chat_id)
 
@@ -151,6 +172,7 @@ async def _classify_with_groq_text(message_text: str, chat_id: int) -> dict:
 - Любые ссылки (t.me, http, www, @username) = COMMERCIAL.
 - Слова про продажу/покупку/аренду = COMMERCIAL.
 - Услуги мастеров = SERVICE.
+- Если текст "(фото без текста)" — это значит фото не удалось проанализировать. Поставь OTHER.
 
 Сообщение: "{message_text}"
 
@@ -158,7 +180,9 @@ async def _classify_with_groq_text(message_text: str, chat_id: int) -> dict:
 {{"category": "SERVICE|SEARCH|COMMERCIAL|OTHER", "reason": "краткое объяснение"}}
     """
     try:
-        response = groq_client.chat.completions.create(
+        print(f"🔍 Вызываю Groq Text (llama-3.3-70b)...")
+        response = await asyncio.to_thread(
+            groq_client.chat.completions.create,
             model="llama-3.3-70b-versatile",
             messages=[
                 {"role": "system", "content": "Ты — модератор. Отвечай только валидным JSON."},
@@ -168,12 +192,13 @@ async def _classify_with_groq_text(message_text: str, chat_id: int) -> dict:
             response_format={"type": "json_object"}
         )
         result = json.loads(response.choices[0].message.content)
+        print(f"📩 Groq Text ответил: {result.get('category')} | {result.get('reason', '')[:60]}")
         return {
             "category": result.get("category", "OTHER"),
             "reason": result.get("reason", "")
         }
     except Exception as e:
-        print(f"❌ Ошибка классификации Groq: {e}")
+        print(f"❌ Ошибка классификации Groq Text: {e}")
         return {"category": "OTHER", "reason": f"Ошибка ИИ: {e}"}
 
 
@@ -201,18 +226,22 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
 
     # Если есть фото — Groq Vision
     if file_id and bot:
+        print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем Groq Vision")
         img_bytes = await _download_file(file_id, bot)
         if img_bytes:
             compressed = _compress_image(img_bytes)
-            result = await _classify_with_groq_vision(message_text, [compressed], chat_id)
+            result = await _classify_with_groq_vision(message_text, [compressed], chat_id, bot=bot)
             if result:
-                print(f"🤖 Groq Vision: {result['category']} | {result['reason']}")
+                print(f"\U0001f916 Groq Vision: {result['category']} | {result['reason']}")
                 return result
             print(f"⚠️ Groq Vision не ответил, используем текст")
+        else:
+            print(f"❌ Не удалось скачать фото, используем текст")
+            await _notify_admin(bot, f"\u26a0\ufe0f <b>Не удалось скачать фото</b> (file_id={file_id[:15]}...) — классификация по тексту")
 
     # Fallback: Groq текст
     text = message_text or "(фото без текста)"
-    return await _classify_with_groq_text(text, chat_id)
+    return await _classify_with_groq_text(text, chat_id, bot=bot)
 
 
 async def classify_album(combined_text: str, messages: list, chat_id: int, bot) -> dict:
@@ -243,16 +272,19 @@ async def classify_album(combined_text: str, messages: list, chat_id: int, bot) 
             photo = getattr(msg, 'photo', None)
             if photo:
                 fid = photo[-1].file_id
+                print(f"📷 Альбом: пробуем Groq Vision для фото {fid[:20]}...")
                 img_bytes = await _download_file(fid, bot)
                 if img_bytes:
                     compressed = _compress_image(img_bytes)
-                    result = await _classify_with_groq_vision(combined_text, [compressed], chat_id)
+                    result = await _classify_with_groq_vision(combined_text, [compressed], chat_id, bot=bot)
                     if result:
-                        print(f"🤖 Groq Vision (альбом): {result['category']} | {result['reason']}")
+                        print(f"\U0001f916 Groq Vision (альбом): {result['category']} | {result['reason']}")
                         return result
                     print(f"⚠️ Groq Vision не ответил на альбом, используем текст")
+                else:
+                    print(f"❌ Не удалось скачать фото из альбома")
                 break
 
     # Fallback: текст
     text = combined_text or "(фото без текста)"
-    return await _classify_with_groq_text(text, chat_id)
+    return await _classify_with_groq_text(text, chat_id, bot=bot)
