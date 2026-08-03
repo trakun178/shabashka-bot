@@ -155,7 +155,7 @@ async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: 
         "Content-Type": "application/json"
     }
     payload = {
-        "model": "glm-4v-flash",  # Бесплатная и очень быстрая модель зрения
+        "model": "glm-4v",  # ИЗМЕНЕНИЕ ЗДЕСЬ: правильное название модели для глобального API
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.2,
         "max_tokens": 200
