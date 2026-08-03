@@ -52,7 +52,7 @@ ADMIN_KEYWORDS = [
     'мут', 'тишина', 'ограничение', 'удалено'
 ]
 
-# НОВЫЕ КЛЮЧЕВЫЕ СЛОВА ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ
+# КЛЮЧЕВЫЕ СЛОВА ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ
 PRICE_KEYWORDS = ["сколько стоит", "можно разместить", "цена", "стоит разместить", "как опубликовать", "как добавить", "реклама"]
 DIALOG_KEYWORDS = ["здравствуйте", "привет", "добрый день", "добрый вечер", "доброе утро", "здравствуй", "ку", "хай", "здаров"]
 
@@ -309,7 +309,6 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text, ca
 # === ОБРАБОТЧИКИ СООБЩЕНИЙ ===
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка сообщений из группы ИЛИ личных сообщений каналу."""
     message = update.message
     if not message:
         return
@@ -664,6 +663,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
             'text': text,
             'media_type': media_type,
             'file_id': file_id,
+            'category': category,
         }
 
         try:
@@ -768,14 +768,14 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             if cached:
                 try:
-                    await save_post_to_db(
-                        None, forwarded,
-                        cached['user_id'], cached['username'],
-                        cached['phone'], cached['text'], 'SERVICE',
-                        cached['media_type'], cached['file_id']
-                    )
+                    # Обновляем статус в БД с PENDING на SERVICE/SEARCH (чтобы не было дублей записей)
+                    supabase.table('published_posts').update({'post_type': cached.get('category', 'SERVICE')})\
+                        .eq('user_id', cached['user_id'])\
+                        .eq('post_text', cached['text'])\
+                        .eq('post_type', 'PENDING')\
+                        .execute()
                 except Exception as db_err:
-                    print(f"⚠️ Ошибка сохранения в БД при одобрении: {db_err}")
+                    print(f"⚠️ Ошибка обновления БД при одобрении: {db_err}")
             await query.edit_message_text("✅ <b>Одобрено и опубликовано в канале!</b>", parse_mode="HTML")
             print("✅ Админ одобрил и опубликовал")
         except Exception as e:
@@ -793,18 +793,20 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             chat_id = int(parts[1])
             msg_id = int(parts[2])
         try:
+            # Удаляем запись из БД, чтобы подписчик не получил блокировку по дублям
             if cached:
                 try:
-                    await save_post_to_db(
-                        None, None,
-                        cached['user_id'], cached['username'],
-                        cached['phone'], cached['text'], 'REJECTED',
-                        cached['media_type'], cached['file_id']
-                    )
+                    supabase.table('published_posts').delete()\
+                        .eq('user_id', cached['user_id'])\
+                        .eq('post_text', cached['text'])\
+                        .eq('post_type', 'PENDING')\
+                        .execute()
+                    print("🗑️ Запись PENDING удалена из БД (отклонено админом)")
                 except Exception as db_err:
-                    print(f"⚠️ Ошибка сохранения отклонённого в БД: {db_err}")
+                    print(f"⚠️ Ошибка удаления из БД при отклонении: {db_err}")
+            
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
-            await query.edit_message_text("❌ <b>Отклонено и удалено из чата.</b>", parse_mode="HTML")
+            await query.edit_message_text("❌ <b>Отклонено. Бот не будет считать это дублем.</b>", parse_mode="HTML")
             print("❌ Админ отклонил и удалил")
         except Exception as e:
             print(f"️ Не удалось удалить сообщение: {e}")
