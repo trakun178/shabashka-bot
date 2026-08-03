@@ -126,12 +126,13 @@ async def extract_phone(text: str) -> str:
     return match.group(1) if match else ""
 
 
-async def check_duplicate_today(user_id: int, username: str, phone: str, text: str, file_id: str = None) -> tuple:
+async def check_duplicate_today(user_id: int, username: str, phone: str, text: str, file_id: str = None, category: str = "") -> tuple:
     now_msk = datetime.now(MSK)
     today_msk = now_msk.date()
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
 
     try:
+        # 1. Проверка на точный дубликат текста (для любых категорий)
         if text and len(text.strip()) > 10:
             dup_text = supabase.table('published_posts').select('id')\
                 .eq('post_text', text)\
@@ -141,15 +142,22 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             if dup_text.data:
                 return (False, "Дубликат текста (уже было сегодня)")
 
+        # Если категория не SERVICE и не SEARCH (например, OTHER) — пропускаем лимиты
+        if category not in ['SERVICE', 'SEARCH']:
+            return (True, "OK")
+
+        # 2. Проверка по телефону (только внутри той же категории!)
         if phone:
             dup_phone = supabase.table('published_posts').select('id')\
                 .eq('phone', phone)\
+                .eq('post_type', category)\
                 .gte('published_at', today_start.isoformat())\
                 .lte('published_at', now_msk.isoformat())\
                 .execute()
             if dup_phone.data:
-                return (False, "Дубликат по телефону")
+                return (False, f"Дубликат по телефону ({category})")
 
+        # 3. Проверка по file_id
         if file_id:
             try:
                 dup_file = supabase.table('published_posts').select('id')\
@@ -161,14 +169,15 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             except Exception:
                 pass
 
-        service_posts = supabase.table('published_posts').select('id')\
+        # 4. Лимит: 1 пост в день на пользователя (отдельно для SERVICE и отдельно для SEARCH)
+        posts = supabase.table('published_posts').select('id')\
             .eq('user_id', user_id)\
-            .eq('post_type', 'SERVICE')\
+            .eq('post_type', category)\
             .gte('published_at', today_start.isoformat())\
             .lte('published_at', now_msk.isoformat())\
             .execute()
-        if service_posts.data and len(service_posts.data) >= 1:
-            return (False, "Лимит: 1 услуга в день")
+        if posts.data and len(posts.data) >= 1:
+            return (False, f"Лимит: 1 объявление ({category}) в день")
     except Exception as e:
         print(f"❌ Ошибка проверки дублей: {e}")
         return (True, "OK")
@@ -481,10 +490,18 @@ async def handle_album(chat_id, messages, user_id, username, context):
     phone = await extract_phone(combined_text)
     ok, dup_reason = await check_duplicate_today(
         user_id, username, phone, combined_text,
-        all_media[0][1] if all_media else None
+        all_media[0][1] if all_media else None, category
     )
     if not ok:
         print(f"❌ {dup_reason}")
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=f"🚫 <b>Альбом отклонен (дубль/лимит)</b>\nПользователь: @{username or user_id}\nПричина: <i>{dup_reason}</i>",
+                parse_mode="HTML"
+            )
+        except:
+            pass
         return
 
     night_mode = not is_working_hours()
@@ -589,9 +606,17 @@ async def process_single_message(message, user_id, username, text, media_type, f
         return
 
     phone = await extract_phone(text)
-    ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id)
+    ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id, category)
     if not ok:
         print(f"❌ {dup_reason}")
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=f"🚫 <b>Пост отклонен (дубль/лимит)</b>\nПользователь: @{username or user_id}\nПричина: <i>{dup_reason}</i>",
+                parse_mode="HTML"
+            )
+        except:
+            pass
         return
 
     night_mode = not is_working_hours()
@@ -873,7 +898,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     phone = await extract_phone(text)
-    ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id)
+    ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id, category)
     if not ok:
         try:
             await message.delete()
