@@ -126,11 +126,11 @@ def _parse_json_response(text: str) -> dict | None:
 
 
 # ============================================================
-# 1) Zhipu AI (GLM-4V) - ОСНОВНОЙ ДЛЯ ФОТО
+# 1) Zhipu AI - ОСНОВНОЙ ДЛЯ ФОТО
 # ============================================================
 
 async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
-    """Классификация фото через Zhipu AI (GLM-4V)."""
+    """Классификация фото через Zhipu AI."""
     if not ZHIPU_API_KEY:
         return None
 
@@ -148,46 +148,63 @@ async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: 
             }
         })
 
-    # ГЛОБАЛЬНЫЙ URL (вместо китайского bigmodel.cn)
     url = "https://api.z.ai/api/paas/v4/chat/completions"
     headers = {
         "Authorization": f"Bearer {ZHIPU_API_KEY}",
         "Content-Type": "application/json"
     }
-    payload = {
-        "model": "glm-4v",  # ИЗМЕНЕНИЕ ЗДЕСЬ: правильное название модели для глобального API
-        "messages": [{"role": "user", "content": content}],
-        "temperature": 0.2,
-        "max_tokens": 200
-    }
+    
+    # Пробуем модели из вашего списка, так как на Z.ai они могут называться иначе
+    vision_models = [
+        "glm-4.5-air", 
+        "glm-5", 
+        "glm-4.7", 
+        "glm-5.2", 
+        "glm-5.1", 
+        "glm-4.7-flash", 
+        "glm-5-turbo",
+        "glm-4v",
+        "glm-4v-flash"
+    ]
+    
+    for model_name in vision_models:
+        payload = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": 0.2,
+            "max_tokens": 200
+        }
 
-    try:
-        print(f"🔍 Zhipu AI Vision попытка (фото {len(images)} шт)...")
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(url, json=payload, headers=headers)
-            
-            if resp.status_code == 429:
-                print("⚠️ Zhipu AI: Слишком много запросов (429)")
+        try:
+            print(f"🔍 Zhipu AI попытка (модель: {model_name})...")
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                
+                if resp.status_code == 429:
+                    print("⚠️ Zhipu AI: Слишком много запросов (429)")
+                    return None
+                    
+                # Если ошибка (модель не найдена или не поддерживает фото), пробуем следующую
+                if resp.status_code != 200:
+                    error_text = resp.text
+                    print(f"⚠️ Модель {model_name} не подошла (HTTP {resp.status_code}). Пробую следующую...")
+                    continue
+                    
+                data = resp.json()
+                text = data["choices"][0]["message"]["content"]
+                print(f"📩 Zhipu ответил (модель {model_name}): {text[:100]}")
+                
+                result = _parse_json_response(text)
+                if result:
+                    return result
                 return None
                 
-            # ДЕТАЛЬНОЕ ЛОГИРОВАНИЕ ОШИБОК
-            if resp.status_code != 200:
-                error_text = resp.text
-                print(f"❌ Zhipu AI HTTP {resp.status_code}: {error_text}")
-                if bot:
-                    await _notify_admin(bot, f"⚠️ <b>Zhipu AI HTTP {resp.status_code}</b>:\n<code>{error_text[:300]}</code>")
-                return None
-                
-            data = resp.json()
-            text = data["choices"][0]["message"]["content"]
-            print(f"📩 Zhipu ответил: {text[:100]}")
-            
-            result = _parse_json_response(text)
-            return result
-            
-    except Exception as e:
-        print(f"❌ Zhipu AI Vision ошибка: {e}")
-        return None
+        except Exception as e:
+            print(f"❌ Zhipu AI ошибка ({model_name}): {e}")
+            continue
+
+    print("❌ Ни одна модель Zhipu не смогла обработать фото. Включаю фолбэк к Gemini.")
+    return None
 
 
 # ============================================================
@@ -317,7 +334,7 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 async def _classify_image(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
     """Классификация фото. Цепочка: Zhipu -> Gemini -> None"""
     
-    # 1. Пробуем Zhipu AI (GLM-4V)
+    # 1. Пробуем Zhipu AI
     result = await _classify_with_zhipu(message_text, images, chat_id, bot=bot)
     if result:
         print(f"🤖 Zhipu Vision: {result['category']} | {result['reason']}")
