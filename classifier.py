@@ -149,48 +149,56 @@ async def _classify_with_qwen(message_text: str, images: list[bytes], chat_id: i
             }
         })
 
-    # URL для OpenAI-совместимого API DashScope
-    url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {QWEN_API_KEY}",
         "Content-Type": "application/json"
     }
     
-    # Пробуем вашу модель и классическую модель зрения как фолбэк
     models_to_try = ["Qwen3.7-Plus", "qwen-vl-plus", "qwen-vl-max"]
     
-    for model_name in models_to_try:
-        payload = {
-            "model": model_name,
-            "messages": [{"role": "user", "content": content}],
-            "temperature": 0.2,
-            "max_tokens": 200
-        }
+    # Пробуем китайский сервер, а при ошибке 401 - международный
+    urls_to_try = [
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
+    ]
+    
+    for url in urls_to_try:
+        for model_name in models_to_try:
+            payload = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": content}],
+                "temperature": 0.2,
+                "max_tokens": 200
+            }
 
-        try:
-            print(f"🔍 Qwen Vision попытка (модель: {model_name}, фото {len(images)} шт)...")
-            async with httpx.AsyncClient(timeout=30) as client:
-                resp = await client.post(url, json=payload, headers=headers)
-                
-                if resp.status_code != 200:
-                    error_text = resp.text
-                    print(f"⚠️ Модель {model_name} не подошла (HTTP {resp.status_code}): {error_text[:150]}")
-                    continue
+            try:
+                print(f"🔍 Qwen Vision попытка (модель: {model_name}, url: {url.split('//')[1][:15]}...)...")
+                async with httpx.AsyncClient(timeout=30) as client:
+                    resp = await client.post(url, json=payload, headers=headers)
                     
-                data = resp.json()
-                text = data["choices"][0]["message"]["content"]
-                print(f"📩 Qwen ответил (модель {model_name}): {text[:100]}")
-                
-                result = _parse_json_response(text)
-                if result:
-                    return result
-                return None
-                
-        except Exception as e:
-            print(f"❌ Qwen Vision ошибка ({model_name}): {e}")
-            continue
+                    if resp.status_code == 401:
+                        print(f"⚠️ Ошибка авторизации (401). Возможно, неверный регион сервера.")
+                        break # Прерываем цикл моделей и пробуем следующий URL
+                    
+                    if resp.status_code != 200:
+                        error_text = resp.text
+                        print(f"⚠️ Модель {model_name} не подошла (HTTP {resp.status_code}): {error_text[:150]}")
+                        continue
+                        
+                    data = resp.json()
+                    text = data["choices"][0]["message"]["content"]
+                    print(f"📩 Qwen ответил (модель {model_name}): {text[:100]}")
+                    
+                    result = _parse_json_response(text)
+                    if result:
+                        return result
+                    return None
+                    
+            except Exception as e:
+                print(f"❌ Qwen Vision ошибка ({model_name}): {e}")
+                continue
 
-    print("❌ Ни одна модель Qwen не смогла обработать фото. Включаю фолбэк к Zhipu.")
+    print("❌ Ни один сервер/модель Qwen не смогла обработать фото. Включаю фолбэк к Zhipu.")
     return None
 
 
