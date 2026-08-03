@@ -919,4 +919,124 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+    try:
+        now_msk = datetime.now(MSK)
+        result = supabase.table('moderation_queue').select('*')\
+            .eq('status', 'in_progress')\
+            .gt('expires_at', now_msk.isoformat())\
+            .order('created_at', desc=True)\
+            .limit(20)\
+            .execute()
+
+        if not result.data:
+            await update.message.reply_text("📭 Нет активных объявлений в работе.")
+            return
+
+        text = " <b>Объявления, взятые в работу:</b>\n\n"
+        for item in result.data:
+            username = item.get('username') or item.get('user_id')
+            created = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
+            expires = datetime.fromisoformat(item['expires_at'].replace('Z', '+00:00'))
+            hours_left = int((expires - now_msk).total_seconds() / 3600)
+
+            text += f"• @{username} — осталось {hours_left}ч\n"
+            text += f"  <i>{item.get('reason', '')[:80]}</i>\n\n"
+
+        await update.message.reply_text(text, parse_mode="HTML")
+    except Exception as e:
+        print(f"❌ Ошибка /queue: {e}")
+        await update.message.reply_text(f"❌ Ошибка: {e}")
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+    try:
+        now_msk = datetime.now(MSK)
+        today_msk = now_msk.date()
+        today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
+
+        total = supabase.table('published_posts').select('id', count='exact').execute()
+        today_posts = supabase.table('published_posts').select('id', count='exact')\
+            .gte('published_at', today_start.isoformat())\
+            .lte('published_at', now_msk.isoformat())\
+            .execute()
+
+        in_progress = supabase.table('moderation_queue').select('id', count='exact')\
+            .eq('status', 'in_progress')\
+            .gt('expires_at', now_msk.isoformat())\
+            .execute()
+
+        total_count = getattr(total, 'count', 0) or 0
+        today_count = getattr(today_posts, 'count', 0) or 0
+        queue_count = getattr(in_progress, 'count', 0) or 0
+
+        await update.message.reply_text(
+            f"📊 <b>Статистика:</b>\n\n"
+            f"Всего постов: {total_count}\n"
+            f"Сегодня: {today_count}\n"
+            f"Взято в работу: {queue_count}",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        print(f"❌ Ошибка /stats: {e}")
+        await update.message.reply_text(f"❌ Ошибка: {e}")
+
+
+# === ЗАПУСК ===
+
+async def post_init(application):
+    print(" Бот запущен. Запускаю автоматическое изучение канала...")
+    await learn_channel_knowledge(application.bot, SOURCE_CHAT_ID)
+    print("✅ База знаний сформирована!")
+
+async def cleanup_job(context):
+    await cleanup_expired_queue()
+    cleanup_stale_albums()
+
+def main():
+    application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("learn", learn_command))
+    application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("queue", queue_command))
+
+    application.add_handler(CallbackQueryHandler(
+        admin_review_callback,
+        pattern=r"^(approve|reject|work|album_approve|album_reject)_.+$"
+    ))
+
+    application.add_handler(MessageHandler(
+        filters.ALL & ~filters.COMMAND,
+        handle_message
+    ))
+
+    application.add_handler(TypeHandler(Update, handle_channel_post))
+
+    application.job_queue.run_daily(
+        lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
+        time=dt_time(hour=4, minute=7)
+    )
+    application.job_queue.run_daily(
+        lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
+        time=dt_time(hour=20, minute=46)
+    )
+    application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
+
+    print("✅ Бот готов к работе. Запускаю webhook...")
+    print(f"📥 SOURCE_CHAT_ID (группа): {SOURCE_CHAT_ID}")
+    print(f"📤 TARGET_CHANNEL_ID (канал): {TARGET_CHANNEL_ID}")
+    print(f" MESSAGE_CHANNEL_ID (личные сообщения каналу): {MESSAGE_CHANNEL_ID}")
+    print(f"⏱ Задержка перед обработкой: {DELAY_SECONDS} сек")
+
+    application.run_webhook(
+        listen="0.0.0.0",
+        port=PORT,
+        url_path=BOT_TOKEN,
+        webhook_url=f"{URL}/{BOT_TOKEN}"
+    )
+
+if __name__ == '__main__':
+    main()
