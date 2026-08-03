@@ -35,7 +35,6 @@ MESSAGE_CHANNEL_ID = os.getenv('MESSAGE_CHANNEL_ID')
 if MESSAGE_CHANNEL_ID:
     MESSAGE_CHANNEL_ID = int(MESSAGE_CHANNEL_ID)
 else:
-    # Автоматическое преобразование: -100... → -207...
     MESSAGE_CHANNEL_ID = int(str(TARGET_CHANNEL_ID).replace("-100", "-207", 1))
 
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
@@ -43,7 +42,6 @@ if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID])
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-# Московское время
 MSK = pytz_timezone('Europe/Moscow')
 
 PHONE_PATTERN = re.compile(r'(\+?3?8?\s?[\(]?\d{3}[\)]?\s?\d{3}[\s\-]?\d{2}[\s\-]?\d{2})')
@@ -54,18 +52,16 @@ ADMIN_KEYWORDS = [
     'мут', 'тишина', 'ограничение', 'удалено'
 ]
 
+# НОВЫЕ КЛЮЧЕВЫЕ СЛОВА ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ
+PRICE_KEYWORDS = ["сколько стоит", "можно разместить", "цена", "стоит разместить", "как опубликовать", "как добавить", "реклама"]
+DIALOG_KEYWORDS = ["здравствуйте", "привет", "добрый день", "добрый вечер", "доброе утро", "здравствуй", "ку", "хай", "здаров"]
+
 WORK_LOCK_HOURS = 24
-DELAY_SECONDS = 60  # Задержка перед обработкой
+DELAY_SECONDS = 60
 
-# Хранилище для группировки альбомов
 album_cache = {}
-ALBUM_CACHE_TTL = 90  # секунд
-
-# Кеш для модерации альбомов: key = первое пересланное админу message_id,
-# value = {"originals": [(chat_id, msg_id), ...], "user_id": ..., ...}
+ALBUM_CACHE_TTL = 90
 album_review_cache = {}
-
-# Кеш для модерации одиночных сообщений: key = (chat_id, msg_id)
 single_review_cache = {}
 
 
@@ -154,7 +150,6 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             if dup_phone.data:
                 return (False, "Дубликат по телефону")
 
-        # Проверка по file_id (для фото/видео без текста)
         if file_id:
             try:
                 dup_file = supabase.table('published_posts').select('id')\
@@ -164,9 +159,8 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
                 if dup_file.data:
                     return (False, "Дубликат по медиафайлу")
             except Exception:
-                pass  # колонки file_id может не быть
+                pass
 
-        # Лимит: 1 SERVICE-пост в день на пользователя
         service_posts = supabase.table('published_posts').select('id')\
             .eq('user_id', user_id)\
             .eq('post_type', 'SERVICE')\
@@ -245,7 +239,6 @@ async def cleanup_expired_queue():
 
 
 def cleanup_stale_albums():
-    """Удаляет из кеша альбомы, которые не были обработаны за TTL секунд."""
     now = time_module.monotonic()
     stale_ids = [
         aid for aid, data in album_cache.items()
@@ -260,14 +253,12 @@ def cleanup_stale_albums():
 
 
 class FakeMessage:
-    """Фейковый объект сообщения для сохранения в БД."""
     def __init__(self, msg_id: int, chat_id: int):
         self.message_id = msg_id
         self.chat_id = chat_id
 
 
 async def save_post_to_db(message, forwarded, user_id, username, phone, text, category, media_type, file_id):
-    """Безопасное сохранение поста в Supabase."""
     _msg = message or forwarded
     post_data = {
         'message_id': _msg.message_id if _msg else 0,
@@ -279,14 +270,12 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text, ca
         'post_type': category,
     }
 
-    # Пробуем добавить media_type — если колонки нет, пропускаем
     try:
         supabase.table('published_posts').select('media_type').limit(1).execute()
         post_data['media_type'] = media_type
     except Exception:
         pass
 
-    # Пробуем добавить file_id — если колонки нет, пропускаем
     if file_id:
         try:
             supabase.table('published_posts').select('file_id').limit(1).execute()
@@ -320,53 +309,92 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = message.from_user
     sender_chat = getattr(message, 'sender_chat', None)
 
-    # ДЕТАЛЬНОЕ ЛОГИРОВАНИЕ
-    print(f"📨 Входящее сообщение:")
-    print(f"   chat_id: {chat_id}")
-    print(f"   from_user: {user.id if user else 'None'} (@{user.username if user else 'N/A'})")
-    print(f"   sender_chat: {sender_chat.id if sender_chat else 'None'}")
-    print(f"   text: {(message.text or message.caption or '')[:50]}")
-    print(f"   SOURCE_CHAT_ID: {SOURCE_CHAT_ID}")
-    print(f"   TARGET_CHANNEL_ID: {TARGET_CHANNEL_ID}")
-    print(f"   MESSAGE_CHANNEL_ID: {MESSAGE_CHANNEL_ID}")
+    # 1. ИГНОРИРУЕМ КОММЕНТАРИИ (ответы на сообщения)
+    if getattr(message, 'reply_to_message', None):
+        print("💬 Это комментарий (ответ). Игнорируем.")
+        return
 
     # 2. Проверяем, откуда пришло сообщение
     if chat_id == SOURCE_CHAT_ID:
         print("   📍 Сообщение из ГРУППЫ")
-        # ИГНОРИРУЕМ посты канала в группе (от имени канала)
         if sender_chat and sender_chat.id == TARGET_CHANNEL_ID:
-            print("   🔄 Игнорируем пост канала в группе")
             return
-        # ИГНОРИРУЕМ пересланные сообщения в группе
         if getattr(message, 'forward_origin', None):
-            print("   🔄 Игнорируем пересланное сообщение в группе")
             return
             
     elif chat_id == TARGET_CHANNEL_ID or chat_id == MESSAGE_CHANNEL_ID:
         print("   📍 Сообщение из ЛИЧНЫХ СООБЩЕНИЙ КАНАЛУ")
-        # Это личные сообщения каналу — обрабатываем
         
     else:
-        print(f"   ❌ Игнорируем: chat_id не совпадает ни с группой, ни с каналом")
         return
 
-    # Игнорируем служебные сообщения
     if await is_service_message(message):
         return
 
     if not user:
-        print("   ⚠️ Нет from_user")
         return
 
     user_id = user.id
     username = user.username
+    first_name = user.first_name or "друг"
     text, media_type, file_id = get_message_content(message)
 
     if not text and not file_id:
-        print("   ⚠️ Нет текста и медиа")
         return
 
-    # ПРОВЕРКА НА АЛЬБОМ
+    # ============================================================
+    # СПЕЦИАЛЬНАЯ ЛОГИКА ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ КАНАЛУ
+    # ============================================================
+    if chat_id == MESSAGE_CHANNEL_ID:
+        lower_text = (text or "").lower()
+
+        # Если человек спросил про цену/размещение
+        if any(kw in lower_text for kw in PRICE_KEYWORDS):
+            reply_text = f"Здравствуйте, {first_name}! Пришлите, пожалуйста, ваше объявление или пост (текстом или фото)."
+            await context.bot.send_message(chat_id=chat_id, reply_to_message_id=message.message_id, text=reply_text)
+            print(f"💬 Ответили на вопрос о цене: {user_id}")
+            return
+
+        # Если человек просто поздоровался или пишет короткую болтовню без объявления
+        is_media = bool(file_id)
+        is_short_dialog = len(lower_text) < 30 and any(kw in lower_text for kw in DIALOG_KEYWORDS)
+
+        if is_short_dialog and not is_media:
+            try:
+                await context.bot.forward_message(
+                    chat_id=ADMIN_USER_ID,
+                    from_chat_id=chat_id,
+                    message_id=message.message_id
+                )
+                await context.bot.send_message(
+                    chat_id=ADMIN_USER_ID,
+                    text=f"💬 <b>Вопрос от подписчика</b>\nПользователь: @{username or user_id}\nНапишите ему в личку канала, чтобы ответить."
+                )
+                
+                await add_to_moderation_queue(
+                    user_id=user_id,
+                    username=username,
+                    admin_id=ADMIN_USER_ID,
+                    chat_id=chat_id,
+                    message_id=message.message_id,
+                    category="dialog",
+                    reason="Общение с админом"
+                )
+                
+                await context.bot.send_message(
+                    chat_id=chat_id, 
+                    reply_to_message_id=message.message_id,
+                    text="Здравствуйте! Я переслал ваше сообщение администратору. Если вы хотите опубликовать объявление — просто пришлите его текстом или фото."
+                )
+                print(f"💬 Переслали диалог от {user_id} админу")
+            except Exception as e:
+                print(f"❌ Ошибка пересылки диалога: {e}")
+            return
+
+    # ============================================================
+    # ОБЫЧНАЯ ОБРАБОТКА (ГРУППА ИЛИ ОБЪЯВЛЕНИЯ В ЛИЧКУ)
+    # ============================================================
+
     media_group_id = getattr(message, 'media_group_id', None)
 
     if media_group_id:
@@ -417,18 +445,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_album(chat_id, messages, user_id, username, context):
-    """Обработка альбома — пересылаем все сообщения с небольшой задержкой.
-    
-    Telegram группирует сообщения в альбом, если они приходят подряд
-    с задержкой менее 1 секунды. Это сохраняет пометку "Переслано от".
-    """
     if not messages:
         return
 
     print(f"📦 Обработка альбома: {len(messages)} медиа")
 
     first_msg = messages[0]
-
     all_media = []
     combined_text = ""
 
@@ -441,7 +463,6 @@ async def handle_album(chat_id, messages, user_id, username, context):
 
     print(f"✅ Альбом собран: {len(all_media)} медиа, текст: {len(combined_text)} симв.")
 
-    # Сначала все проверки
     active_work = await is_user_in_work(user_id)
     if active_work:
         print(f"️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
@@ -469,8 +490,6 @@ async def handle_album(chat_id, messages, user_id, username, context):
     night_mode = not is_working_hours()
 
     if category in ['SERVICE', 'SEARCH']:
-        # ✅ ПЕРЕСЫЛАЕМ ВЕСЬ АЛЬБОМ ОДНИМ ВЫЗОВОМ — forward_messages (мн.ч.)
-        # Один API-вызов = Telegram сохраняет группировку альбома + «Переслано от»
         try:
             message_ids = [msg.message_id for msg in messages]
             forwarded_messages = await context.bot.forward_messages(
@@ -478,8 +497,6 @@ async def handle_album(chat_id, messages, user_id, username, context):
                 from_chat_id=chat_id,
                 message_ids=message_ids
             )
-            # forward_messages возвращает MessageId (только message_id, без chat_id)
-            # Оборачиваем в FakeMessage чтобы save_post_to_db работала
             if isinstance(forwarded_messages, tuple):
                 fake_forwarded = FakeMessage(forwarded_messages[0].message_id, TARGET_CHANNEL_ID)
                 fwd_count = len(forwarded_messages)
@@ -501,7 +518,6 @@ async def handle_album(chat_id, messages, user_id, username, context):
             traceback.print_exc()
 
     else:
-        # ⚠️ АЛЬБОМ ТРЕБУЕТ МОДЕРАЦИИ — пересылаем админу одним вызовом
         try:
             message_ids = [msg.message_id for msg in messages]
             forwarded_to_admin = await context.bot.forward_messages(
@@ -554,7 +570,6 @@ async def handle_album(chat_id, messages, user_id, username, context):
 
 
 async def process_single_message(message, user_id, username, text, media_type, file_id, context):
-    """Обработка одного сообщения (не альбом)."""
     if not text and not file_id:
         return
 
@@ -583,7 +598,6 @@ async def process_single_message(message, user_id, username, text, media_type, f
 
     if category in ['SERVICE', 'SEARCH']:
         try:
-            # ✅ ПЕРЕСЫЛАЕМ сообщение (сохраняет "Переслано от" для всех типов)
             forwarded = await context.bot.forward_message(
                 chat_id=TARGET_CHANNEL_ID,
                 from_chat_id=message.chat_id,
@@ -609,14 +623,12 @@ async def process_single_message(message, user_id, username, text, media_type, f
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
 
-        # ✅ ПЕРЕСЫЛАЕМ сообщение админу
         forwarded = await context.bot.forward_message(
             chat_id=ADMIN_USER_ID,
             from_chat_id=message.chat_id,
             message_id=message.message_id
         )
 
-        # Сохраняем данные для кнопки одобрения (без get_message)
         cache_key = f"{message.chat_id}_{message.message_id}"
         single_review_cache[cache_key] = {
             'chat_id': message.chat_id,
@@ -629,7 +641,6 @@ async def process_single_message(message, user_id, username, text, media_type, f
             'file_id': file_id,
         }
 
-        # Сохраняем отправленный на модерацию пост в БД (с типом PENDING)
         try:
             await save_post_to_db(
                 message, None, user_id, username, phone,
@@ -661,14 +672,12 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
     data = query.data
 
     if data.startswith('album_approve_'):
-        # Одобрение альбома — пересылаем все оригиналы в канал одним вызовом
         review_key = int(data[len('album_approve_'):])
         album_data = album_review_cache.pop(review_key, None)
         if not album_data:
             await query.edit_message_text("⚠️ Данные альбома устарели.", parse_mode="HTML")
             return
         try:
-            # Пересылаем весь альбом в канал одним вызовом
             orig_chat = album_data['originals'][0][0]
             orig_ids = [orig[1] for orig in album_data['originals']]
             forwarded = await context.bot.forward_messages(
@@ -676,7 +685,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 from_chat_id=orig_chat,
                 message_ids=orig_ids
             )
-            # forward_messages возвращает MessageId — оборачиваем в FakeMessage
             if isinstance(forwarded, tuple):
                 fake_forwarded = FakeMessage(forwarded[0].message_id, TARGET_CHANNEL_ID)
             else:
@@ -698,7 +706,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(f"❌ Ошибка: {e}")
 
     elif data.startswith('album_reject_'):
-        # Отклонение альбома — удаляем все оригинальные сообщения
         review_key = int(data[len('album_reject_'):])
         album_data = album_review_cache.pop(review_key, None)
         if not album_data:
@@ -719,7 +726,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(f"⚠️ Ошибка: {e}")
 
     elif data.startswith('approve_'):
-        cache_key = data[len('approve_'):]  # "chat_id_msg_id"
+        cache_key = data[len('approve_'):]
         cached = single_review_cache.pop(cache_key, None)
         if cached:
             chat_id = cached['chat_id']
@@ -729,13 +736,11 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             chat_id = int(parts[1])
             msg_id = int(parts[2])
         try:
-            # ✅ ПЕРЕСЫЛАЕМ сообщение в канал
             forwarded = await context.bot.forward_message(
                 chat_id=TARGET_CHANNEL_ID,
                 from_chat_id=chat_id,
                 message_id=msg_id
             )
-            # Сохраняем в БД (используем кэш, без get_message)
             if cached:
                 try:
                     await save_post_to_db(
@@ -753,7 +758,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(f"❌ Ошибка: {e}")
 
     elif data.startswith('reject_'):
-        cache_key = data[len('reject_'):]  # "chat_id_msg_id"
+        cache_key = data[len('reject_'):]
         cached = single_review_cache.pop(cache_key, None)
         if cached:
             chat_id = cached['chat_id']
@@ -763,7 +768,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             chat_id = int(parts[1])
             msg_id = int(parts[2])
         try:
-            # Сохраняем отклонённый в БД из кэша (без get_message)
             if cached:
                 try:
                     await save_post_to_db(
@@ -820,7 +824,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработка постов, опубликованных самим каналом."""
     message = getattr(update, 'channel_post', None)
     if not message:
         return
@@ -878,7 +881,6 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
             print(f"️ Не удалось удалить дубликат: {e}")
         return
 
-    # Сохраняем ЛЮБОЙ пост из канала в БД для проверки дубликатов
     await save_post_to_db(
         message, message, user_id, username, phone,
         text, category, media_type, file_id
@@ -906,149 +908,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML"
     )
 
-
 async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_USER_ID:
         return
-
     msg = await update.message.reply_text("🤖 Начинаю изучение канала и правил (это займёт ~20 секунд)...")
     knowledge = await learn_channel_knowledge(context.bot, SOURCE_CHAT_ID)
-
     await msg.edit_text(
         f"✅ <b>База знаний обновлена!</b>\n\n<i>{knowledge[:800]}...</i>",
         parse_mode="HTML"
     )
 
-
 async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_USER_ID:
-        return
-
-    try:
-        now_msk = datetime.now(MSK)
-        result = supabase.table('moderation_queue').select('*')\
-            .eq('status', 'in_progress')\
-            .gt('expires_at', now_msk.isoformat())\
-            .order('created_at', desc=True)\
-            .limit(20)\
-            .execute()
-
-        if not result.data:
-            await update.message.reply_text("📭 Нет активных объявлений в работе.")
-            return
-
-        text = " <b>Объявления, взятые в работу:</b>\n\n"
-        for item in result.data:
-            username = item.get('username') or item.get('user_id')
-            created = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
-            expires = datetime.fromisoformat(item['expires_at'].replace('Z', '+00:00'))
-            hours_left = int((expires - now_msk).total_seconds() / 3600)
-
-            text += f"• @{username} — осталось {hours_left}ч\n"
-            text += f"  <i>{item.get('reason', '')[:80]}</i>\n\n"
-
-        await update.message.reply_text(text, parse_mode="HTML")
-    except Exception as e:
-        print(f"❌ Ошибка /queue: {e}")
-        await update.message.reply_text(f"❌ Ошибка: {e}")
-
-
-async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_USER_ID:
-        return
-    try:
-        now_msk = datetime.now(MSK)
-        today_msk = now_msk.date()
-        today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
-
-        total = supabase.table('published_posts').select('id', count='exact').execute()
-        today_posts = supabase.table('published_posts').select('id', count='exact')\
-            .gte('published_at', today_start.isoformat())\
-            .lte('published_at', now_msk.isoformat())\
-            .execute()
-
-        in_progress = supabase.table('moderation_queue').select('id', count='exact')\
-            .eq('status', 'in_progress')\
-            .gt('expires_at', now_msk.isoformat())\
-            .execute()
-
-        total_count = getattr(total, 'count', 0) or 0
-        today_count = getattr(today_posts, 'count', 0) or 0
-        queue_count = getattr(in_progress, 'count', 0) or 0
-
-        await update.message.reply_text(
-            f"📊 <b>Статистика:</b>\n\n"
-            f"Всего постов: {total_count}\n"
-            f"Сегодня: {today_count}\n"
-            f"Взято в работу: {queue_count}",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        print(f"❌ Ошибка /stats: {e}")
-        await update.message.reply_text(f"❌ Ошибка: {e}")
-
-
-# === ЗАПУСК ===
-
-async def post_init(application):
-    print(" Бот запущен. Запускаю автоматическое изучение канала...")
-    await learn_channel_knowledge(application.bot, SOURCE_CHAT_ID)
-    print("✅ База знаний сформирована!")
-
-
-async def cleanup_job(context):
-    await cleanup_expired_queue()
-    cleanup_stale_albums()
-
-
-def main():
-    application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-
-    # Команды
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("learn", learn_command))
-    application.add_handler(CommandHandler("stats", stats_command))
-    application.add_handler(CommandHandler("queue", queue_command))
-
-    # Callback-кнопки админа
-    application.add_handler(CallbackQueryHandler(
-        admin_review_callback,
-        pattern=r"^(approve|reject|work|album_approve|album_reject)_.+$"
-    ))
-
-    # Сообщения из группы и личные сообщения каналу
-    application.add_handler(MessageHandler(
-        filters.ALL & ~filters.COMMAND,
-        handle_message
-    ))
-
-    # Посты канала
-    application.add_handler(TypeHandler(Update, handle_channel_post))
-
-    # Планировщики
-    application.job_queue.run_daily(
-        lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
-        time=dt_time(hour=4, minute=7)
-    )
-    application.job_queue.run_daily(
-        lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
-        time=dt_time(hour=20, minute=46)
-    )
-    application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
-
-    print("✅ Бот готов к работе. Запускаю webhook...")
-    print(f"📥 SOURCE_CHAT_ID (группа): {SOURCE_CHAT_ID}")
-    print(f"📤 TARGET_CHANNEL_ID (канал): {TARGET_CHANNEL_ID}")
-    print(f" MESSAGE_CHANNEL_ID (личные сообщения каналу): {MESSAGE_CHANNEL_ID}")
-    print(f"⏱ Задержка перед обработкой: {DELAY_SECONDS} сек")
-
-    application.run_webhook(
-        listen="0.0.0.0",
-        port=PORT,
-        url_path=BOT_TOKEN,
-        webhook_url=f"{URL}/{BOT_TOKEN}"
-    )
-
-
-if __name__ == '__main__':
-    main()
+    if update
