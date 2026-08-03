@@ -148,7 +148,8 @@ async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: 
             }
         })
 
-    url = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    # ГЛОБАЛЬНЫЙ URL (вместо китайского bigmodel.cn)
+    url = "https://api.z.ai/api/paas/v4/chat/completions"
     headers = {
         "Authorization": f"Bearer {ZHIPU_API_KEY}",
         "Content-Type": "application/json"
