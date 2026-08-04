@@ -30,7 +30,6 @@ ADMIN_USER_ID = int(os.getenv('ADMIN_USER_ID') or '0')
 PORT = int(os.getenv('PORT', 8080))
 URL = os.getenv('RENDER_EXTERNAL_URL', 'https://shabashka-bot.onrender.com')
 
-# ID для личных сообщений каналу (из переменной окружения или автоматически)
 MESSAGE_CHANNEL_ID = os.getenv('MESSAGE_CHANNEL_ID')
 if MESSAGE_CHANNEL_ID:
     MESSAGE_CHANNEL_ID = int(MESSAGE_CHANNEL_ID)
@@ -52,7 +51,6 @@ ADMIN_KEYWORDS = [
     'мут', 'тишина', 'ограничение', 'удалено'
 ]
 
-# КЛЮЧЕВЫЕ СЛОВА ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ
 PRICE_KEYWORDS = ["сколько стоит", "можно разместить", "цена", "стоит разместить", "как опубликовать", "как добавить", "реклама"]
 DIALOG_KEYWORDS = ["здравствуйте", "привет", "добрый день", "добрый вечер", "доброе утро", "здравствуй", "ку", "хай", "здаров"]
 
@@ -132,8 +130,8 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
 
     try:
-        # 1. Проверка на точный дубликат текста (для любых категорий)
-        if text and len(text.strip()) > 10:
+        # 1. Для SERVICE: проверка точного дубликата текста (даже если нет контактов)
+        if category == 'SERVICE' and text and len(text.strip()) > 10:
             dup_text = supabase.table('published_posts').select('id')\
                 .eq('post_text', text)\
                 .gte('published_at', today_start.isoformat())\
@@ -142,11 +140,12 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             if dup_text.data:
                 return (False, "Дубликат текста (уже было сегодня)")
 
-        # Если категория не SERVICE и не SEARCH (например, OTHER) — пропускаем лимиты
+        # Если категория не SERVICE и не SEARCH — пропускаем лимиты
         if category not in ['SERVICE', 'SEARCH']:
             return (True, "OK")
 
-        # 2. Проверка по телефону (только внутри той же категории!)
+        # 2. Проверка по телефону (для SERVICE и SEARCH)
+        # Если кто-то сегодня уже публиковал пост с этим номером в этой же категории — это дубль
         if phone:
             dup_phone = supabase.table('published_posts').select('id')\
                 .eq('phone', phone)\
@@ -157,7 +156,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             if dup_phone.data:
                 return (False, f"Дубликат по телефону ({category})")
 
-        # 3. Проверка по file_id
+        # 3. Проверка по file_id (для фото/видео без текста)
         if file_id:
             try:
                 dup_file = supabase.table('published_posts').select('id')\
@@ -169,15 +168,31 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             except Exception:
                 pass
 
-        # 4. Лимит: 1 пост в день на пользователя (отдельно для SERVICE и отдельно для SEARCH)
-        posts = supabase.table('published_posts').select('id')\
-            .eq('user_id', user_id)\
-            .eq('post_type', category)\
-            .gte('published_at', today_start.isoformat())\
-            .lte('published_at', now_msk.isoformat())\
-            .execute()
-        if posts.data and len(posts.data) >= 1:
-            return (False, f"Лимит: 1 объявление ({category}) в день")
+        # 4. Лимиты и специфичные проверки дублей
+        if category == 'SERVICE':
+            # Лимит: 1 услуга в день от одного пользователя
+            posts = supabase.table('published_posts').select('id')\
+                .eq('user_id', user_id)\
+                .eq('post_type', 'SERVICE')\
+                .gte('published_at', today_start.isoformat())\
+                .lte('published_at', now_msk.isoformat())\
+                .execute()
+            if posts.data and len(posts.data) >= 1:
+                return (False, "Лимит: 1 услуга (SERVICE) в день")
+        
+        elif category == 'SEARCH':
+            # Для SEARCH лимита НЕТ! 
+            # Но если прислали точно такой же текст, и в нем есть контакт (@ или тел), то это дубль
+            if text and len(text.strip()) > 10 and ('@' in text or phone):
+                dup_search = supabase.table('published_posts').select('id')\
+                    .eq('post_text', text)\
+                    .eq('post_type', 'SEARCH')\
+                    .gte('published_at', today_start.isoformat())\
+                    .lte('published_at', now_msk.isoformat())\
+                    .execute()
+                if dup_search.data:
+                    return (False, "Дубликат текста с контактом (SEARCH)")
+
     except Exception as e:
         print(f"❌ Ошибка проверки дублей: {e}")
         return (True, "OK")
@@ -317,12 +332,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = message.from_user
     sender_chat = getattr(message, 'sender_chat', None)
 
-    # 1. ИГНОРИРУЕМ КОММЕНТАРИИ (ответы на сообщения)
     if getattr(message, 'reply_to_message', None):
         print("💬 Это комментарий (ответ). Игнорируем.")
         return
 
-    # 2. Проверяем, откуда пришло сообщение
     if chat_id == SOURCE_CHAT_ID:
         print("   📍 Сообщение из ГРУППЫ")
         if sender_chat and sender_chat.id == TARGET_CHANNEL_ID:
@@ -350,20 +363,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text and not file_id:
         return
 
-    # ============================================================
-    # СПЕЦИАЛЬНАЯ ЛОГИКА ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ КАНАЛУ
-    # ============================================================
     if chat_id == MESSAGE_CHANNEL_ID:
         lower_text = (text or "").lower()
 
-        # Если человек спросил про цену/размещение
         if any(kw in lower_text for kw in PRICE_KEYWORDS):
             reply_text = f"Здравствуйте, {first_name}! Пришлите, пожалуйста, ваше объявление или пост (текстом или фото)."
             await context.bot.send_message(chat_id=chat_id, reply_to_message_id=message.message_id, text=reply_text)
             print(f"💬 Ответили на вопрос о цене: {user_id}")
             return
 
-        # Если человек просто поздоровался или пишет короткую болтовню без объявления
         is_media = bool(file_id)
         is_short_dialog = len(lower_text) < 30 and any(kw in lower_text for kw in DIALOG_KEYWORDS)
 
@@ -398,10 +406,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 print(f"❌ Ошибка пересылки диалога: {e}")
             return
-
-    # ============================================================
-    # ОБЫЧНАЯ ОБРАБОТКА (ГРУППА ИЛИ ОБЪЯВЛЕНИЯ В ЛИЧКУ)
-    # ============================================================
 
     media_group_id = getattr(message, 'media_group_id', None)
 
@@ -768,7 +772,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             if cached:
                 try:
-                    # Обновляем статус в БД с PENDING на SERVICE/SEARCH (чтобы не было дублей записей)
                     supabase.table('published_posts').update({'post_type': cached.get('category', 'SERVICE')})\
                         .eq('user_id', cached['user_id'])\
                         .eq('post_text', cached['text'])\
@@ -793,7 +796,6 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             chat_id = int(parts[1])
             msg_id = int(parts[2])
         try:
-            # Удаляем запись из БД, чтобы подписчик не получил блокировку по дублям
             if cached:
                 try:
                     supabase.table('published_posts').delete()\
