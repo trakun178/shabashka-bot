@@ -41,7 +41,8 @@ if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID])
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 MSK = pytz_timezone('Europe/Moscow')
 
-PHONE_PATTERN = re.compile(r'(\+?3?8?\s?[\(]?\d{3}[\)]?\s?\d{3}[\s\-]?\d{2}[\s\-]?\d{2})')
+# ✅ НОВАЯ регулярка телефона: ловит +7999..., +7 949 478-32-54, 8999..., +380...
+PHONE_PATTERN = re.compile(r'(\+\d[\d\s\-\(\)]{6,17}\d|\b8[\d\s\-\(\)]{9,15}\d)')
 
 ADMIN_KEYWORDS = [
     'заблокирован', 'забанен', 'бан', 'предупреждение', 'варн',
@@ -59,14 +60,14 @@ PRICE_QUESTION_KEYWORDS = [
 ]
 DIALOG_KEYWORDS = ["здравствуйте", "привет", "добрый день", "добрый вечер", "доброе утро", "здравствуй", "ку", "хай", "здаров"]
 
-# ✅ ФИЛЬТР 3: короткие бессмысленные сообщения
+# Короткие бессмысленные сообщения
 JUNK_WORDS = [
     'ок', 'окей', 'спс', 'спасибо', 'да', 'нет', 'ага', 'угу', 'норм',
     'понял', 'понятно', 'ясно', 'ладно', 'хорошо', '+', 'плюс', 'минус',
-    'ок.', 'ок!', 'да.', 'нет.', '👍', '🙏', '🔥'
+    'ок.', 'ок!', 'да.', 'нет.', '👍', '', ''
 ]
 
-# ✅ Регулярка для эмодзи
+# Регулярка для эмодзи
 EMOJI_PATTERN = re.compile(
     "["
     "\U0001F600-\U0001F64F"
@@ -119,14 +120,12 @@ def is_short_junk(text: str) -> bool:
 
 
 def is_junk_media(message) -> bool:
-    """✅ Стикеры — всегда; GIF/кружки/голосовые — если без текста."""
-    # Стикеры игнорируем ВСЕГДА
+    """Стикеры — всегда; GIF/кружки/голосовые — если без текста."""
     if getattr(message, 'sticker', None):
         return True
     text = (message.text or message.caption or "").strip()
     if text:
         return False
-    # GIF (animation), кружки, голосовые без текста
     if any([
         getattr(message, 'animation', None),
         getattr(message, 'video_note', None),
@@ -198,10 +197,17 @@ def get_message_content(message) -> tuple:
 
 
 async def extract_phone(text: str) -> str:
+    """✅ Извлекает телефон и НОРМАЛИЗУЕТ до цифр: 79494783254."""
     if not text:
         return ""
     match = PHONE_PATTERN.search(text)
-    return match.group(1) if match else ""
+    if not match:
+        return ""
+    digits = re.sub(r'\D', '', match.group(1))
+    # 8999... → 7999...
+    if len(digits) == 11 and digits.startswith('8'):
+        digits = '7' + digits[1:]
+    return digits
 
 
 async def check_duplicate_today(user_id: int, username: str, phone: str, text: str, file_id: str = None, category: str = "") -> tuple:
@@ -210,8 +216,8 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
 
     try:
-        # 1. Дубликат текста (SERVICE)
-        if category == 'SERVICE' and text and len(text.strip()) > 10:
+        # ✅ 1. Дубликат ТЕКСТА — для SERVICE и SEARCH, БЕЗ требования телефона
+        if category in ['SERVICE', 'SEARCH'] and text and len(text.strip()) > 10:
             dup_text = supabase.table('published_posts').select('id')\
                 .eq('post_text', text)\
                 .gte('published_at', today_start.isoformat())\
@@ -223,7 +229,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
         if category not in ['SERVICE', 'SEARCH']:
             return (True, "OK")
 
-        # 2. Дубликат по телефону
+        # 2. Дубликат по телефону (нормализованный)
         if phone:
             dup_phone = supabase.table('published_posts').select('id')\
                 .eq('phone', phone)\
@@ -246,7 +252,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             except Exception:
                 pass
 
-        # 4. Лимиты
+        # 4. Лимит: 1 SERVICE в день
         if category == 'SERVICE':
             posts = supabase.table('published_posts').select('id')\
                 .eq('user_id', user_id)\
@@ -256,16 +262,6 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
                 .execute()
             if posts.data and len(posts.data) >= 1:
                 return (False, "Лимит: 1 услуга (SERVICE) в день")
-        elif category == 'SEARCH':
-            if text and len(text.strip()) > 10 and ('@' in text or phone):
-                dup_search = supabase.table('published_posts').select('id')\
-                    .eq('post_text', text)\
-                    .eq('post_type', 'SEARCH')\
-                    .gte('published_at', today_start.isoformat())\
-                    .lte('published_at', now_msk.isoformat())\
-                    .execute()
-                if dup_search.data:
-                    return (False, "Дубликат текста с контактом (SEARCH)")
     except Exception as e:
         print(f"❌ Ошибка проверки дублей: {e}")
         return (True, "OK")
@@ -343,7 +339,7 @@ class FakeMessage:
 
 
 async def save_post_to_db(message, forwarded, user_id, username, phone, text, category, media_type, file_id):
-    """✅ ИСПРАВЛЕНО: явно пишем published_at — иначе дубли не находятся!"""
+    """✅ Явно пишем published_at — иначе дубли не находятся!"""
     _msg = message or forwarded
     post_data = {
         'message_id': _msg.message_id if _msg else 0,
@@ -353,7 +349,7 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text, ca
         'phone': phone,
         'post_text': text,
         'post_type': category,
-        'published_at': datetime.now(MSK).isoformat(),  # ← КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ
+        'published_at': datetime.now(MSK).isoformat(),  # ← КЛЮЧЕВОЕ
     }
 
     try:
@@ -432,17 +428,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     first_name = user.first_name or "друг"
     text, media_type, file_id = get_message_content(message)
 
-    # ✅ ФИЛЬТР: стикеры / GIF / кружки / голосовые без текста
+    # ФИЛЬТР: стикеры / GIF / кружки / голосовые без текста
     if is_junk_media(message):
         print(f"🗑 [ИГНОР] Мусорное медиа: {media_type}")
         return
 
-    # ✅ ФИЛЬТР: только эмодзи
+    # ФИЛЬТР: только эмодзи
     if text and is_only_emoji(text):
         print(f"😂 [ИГНОР] Только эмодзи: {text[:30]}")
         return
 
-    # ✅ ФИЛЬТР: короткие ок/спс/+
+    # ФИЛЬТР: короткие ок/спс/+
     if text and is_short_junk(text):
         print(f"🗑 [ИГНОР] Короткое бессмысленное: {text[:30]}")
         return
@@ -453,15 +449,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lower_text = (text or "").lower()
 
-    # ✅ ИСПРАВЛЕНИЕ №5: вопросы о цене — и в ГРУППЕ, и в ЛС
+    # ✅ Вопросы о цене — и в ГРУППЕ, и в ЛС
     if chat_id == MESSAGE_CHANNEL_ID:
         if any(kw in lower_text for kw in PRICE_KEYWORDS):
             reply_text = f"Здравствуйте, {first_name}! Пришлите, пожалуйста, ваше объявление или пост (текстом или фото)."
-            await context.bot.send_message(chat_id=chat_id, reply_to_message_id=message.message_id, text=reply_text)
-            print(f"💬 Ответили на вопрос о цене (ЛС): {user_id}")
+            try:
+                await context.bot.send_message(chat_id=chat_id, reply_to_message_id=message.message_id, text=reply_text)
+                print(f"💬 Ответили на вопрос о цене (ЛС): {user_id}")
+            except Exception as e:
+                print(f"❌ НЕ СМОГ ответить в ЛС канала: {e}")
+                await context.bot.send_message(
+                    chat_id=ADMIN_USER_ID,
+                    text=f"⚠️ <b>Бот не может отвечать в ЛС канала!</b>\nОшибка: {e}\nПроверьте: бот — админ канала с правом «Manage direct messages».",
+                    parse_mode="HTML"
+                )
             return
     else:
-        # В группе отвечаем только на явные вопросы о размещении
         if any(kw in lower_text for kw in PRICE_QUESTION_KEYWORDS):
             reply_text = f"Здравствуйте, {first_name}! По вопросам цены и размещения объявлений — напишите в личные сообщения канала."
             try:
