@@ -9,24 +9,15 @@ from PIL import Image
 from groq import Groq
 from knowledge import get_channel_knowledge
 
+# Инициализация клиентов
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 ADMIN_ID = int(os.getenv('ADMIN_USER_ID') or '0')
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
 ZHIPU_API_KEY = os.getenv('ZHIPU_API_KEY', '')
 QWEN_API_KEY = os.getenv('QWEN_API_KEY', '')
 
-# Регулярка для поиска ссылок
-URL_PATTERN = re.compile(
-    r'(https?://\S+|www\.\S+|t\.me/\S+|tg://\S+|@\w{4,}|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\S*)',
-    re.IGNORECASE
-)
-
-# Ключевые слова коммерции
-COMMERCIAL_KEYWORDS = ["продам", "куплю", "сдам", "сдаю", "аренда", "сниму", "продажа", "купить", "продать"]
-
 # Кэш для файла_id → bytes
 _file_cache = {}
-
 MAX_IMAGE_SIZE = 512
 
 
@@ -111,6 +102,7 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 def _parse_json_response(text: str) -> dict | None:
     """Извлекает JSON из ответа модели."""
     text = text.strip()
+    # Удаляем лишние маркеры кода, если ИИ их добавил
     if text.startswith("```"):
         text = text.split("\n", 1)[1] if "\n" in text else text[3:]
         if text.endswith("```"):
@@ -142,7 +134,7 @@ async def _classify_with_qwen(message_text: str, images: list[bytes], chat_id: i
     knowledge = await get_channel_knowledge(chat_id)
     prompt = _build_vision_prompt(knowledge, message_text)
 
-    # Формируем контент
+    # Формируем контент в формате OpenAI
     content = [{"type": "text", "text": prompt}]
     for img_bytes in images:
         b64 = base64.b64encode(img_bytes).decode('utf-8')
@@ -440,25 +432,8 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
     """
     Классификация сообщения.
     Если есть фото — Qwen -> Zhipu -> Gemini -> Groq Text.
-    Если нет — быстрые проверки + Groq текст.
+    Если нет — Groq текст.
     """
-    # Быстрая проверка: ссылки → COMMERCIAL
-    if message_text and URL_PATTERN.search(message_text):
-        return {
-            "category": "COMMERCIAL",
-            "reason": f"Обнаружена ссылка: {URL_PATTERN.search(message_text).group(0)}"
-        }
-
-    # Быстрая проверка: коммерческие слова
-    if message_text:
-        lower_text = message_text.lower()
-        for word in COMMERCIAL_KEYWORDS:
-            if word in lower_text.split():
-                return {
-                    "category": "COMMERCIAL",
-                    "reason": f"Обнаружено коммерческое слово: {word}"
-                }
-
     # Если есть фото — пробуем Vision API
     if file_id and bot:
         print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем Vision API")
@@ -483,23 +458,6 @@ async def classify_album(combined_text: str, messages: list, chat_id: int, bot) 
     Классификация альбома — 1 фото через vision.
     Qwen -> Zhipu -> Gemini -> текст.
     """
-    # Быстрая проверка: ссылки → COMMERCIAL
-    if combined_text and URL_PATTERN.search(combined_text):
-        return {
-            "category": "COMMERCIAL",
-            "reason": f"Обнаружена ссылка: {URL_PATTERN.search(combined_text).group(0)}"
-        }
-
-    # Быстрая проверка: коммерческие слова
-    if combined_text:
-        lower_text = combined_text.lower()
-        for word in COMMERCIAL_KEYWORDS:
-            if word in lower_text.split():
-                return {
-                    "category": "COMMERCIAL",
-                    "reason": f"Обнаружено коммерческое слово: {word}"
-                }
-
     # Vision API — 1 фото из альбома
     if bot:
         for msg in messages:

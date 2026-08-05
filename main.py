@@ -196,19 +196,6 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
     return (True, "OK")
 
 
-async def check_banned(text: str) -> tuple:
-    if not text:
-        return (True, "OK")
-    try:
-        banned = supabase.table('banned_content').select('keyword', 'content_type').execute()
-        for item in (banned.data or []):
-            if item['keyword'].lower() in text.lower():
-                return (False, f"Запрещено: {item['content_type']} - {item['keyword']}")
-    except Exception as e:
-        print(f"❌ Ошибка проверки banned: {e}")
-    return (True, "OK")
-
-
 async def is_user_in_work(user_id: int) -> dict | None:
     try:
         now_msk = datetime.now(MSK)
@@ -481,11 +468,6 @@ async def handle_album(chat_id, messages, user_id, username, context):
     reason = classification['reason']
     print(f"🤖 ИИ (альбом): {category} | {reason}")
 
-    ok, ban_reason = await check_banned(combined_text)
-    if not ok:
-        print(f"❌ {ban_reason}")
-        return
-
     phone = await extract_phone(combined_text)
     ok, dup_reason = await check_duplicate_today(
         user_id, username, phone, combined_text,
@@ -603,11 +585,6 @@ async def process_single_message(message, user_id, username, text, media_type, f
     category = classification['category']
     reason = classification['reason']
     print(f"🤖 ИИ: {category} | {reason}")
-
-    ok, ban_reason = await check_banned(text)
-    if not ok:
-        print(f"❌ {ban_reason}")
-        return
 
     phone = await extract_phone(text)
     ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id, category)
@@ -898,14 +875,6 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     classification = await classify_message(text, message.chat_id, bot=context.bot, file_id=file_id)
     category = classification['category']
-
-    ok, ban_reason = await check_banned(text)
-    if not ok:
-        try:
-            await message.delete()
-        except Exception as e:
-            print(f"⚠️ Не удалось удалить запрещённый пост: {e}")
-        return
 
     phone = await extract_phone(text)
     ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id, category)
