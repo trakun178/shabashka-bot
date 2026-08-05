@@ -24,20 +24,20 @@ URL_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# Голые домены типа MAKE.COM, site.ru (с белым списком TLD, без ложных срабатываний)
+# Голые домены (MAKE.COM, site.ru) — с белым списком TLD, без ложных срабатываний
 DOMAIN_PATTERN = re.compile(
     r'\b[a-z0-9-]+\.(com|net|org|ru|ua|su|io|info|biz|tv|me|рф|сайт)\b',
     re.IGNORECASE
 )
 
 # ============================================================
-# COMMERCIAL: финансовые схемы, продажа товаров, нетематические услуги
+# COMMERCIAL: финансы/схемы, продажа товаров, нетематические услуги
 # ============================================================
 COMMERCIAL_PHRASES = [
     "обналич", "обнал", "помогу заработать", "помогу с заработ",
-    "помогу заработать", "дам денег", "дам в долг", "вывод денег",
-    "легкие деньги", "лёгкие деньги", "без вложений", "пассивный доход",
-    "удаленный заработок", "заработок в интернете"
+    "дам денег", "дам в долг", "вывод денег",
+    "легкие деньги", "лёгкие деньги", "без вложений",
+    "пассивный доход", "удаленный заработок", "заработок в интернете"
 ]
 
 COMMERCIAL_WORDS_PATTERN = re.compile(
@@ -65,7 +65,7 @@ SERVICE_KEYWORDS = [
 SEARCH_KEYWORDS = ["ищу", "требуется", "нужен", "нужна", "найму", "ваканс"]
 
 # Телефон для быстрой проверки услуг
-PHONE_PATTERN = re.compile(r'(\+?3?8?\s?[\(]?\d{3}[\)]?\s?\d{3}[\s\-]?\d{2}[\s\-]?\d{2})')
+PHONE_PATTERN = re.compile(r'(\+\d[\d\s\-\(\)]{6,17}\d|\b8[\d\s\-\(\)]{9,15}\d)')
 
 _file_cache = {}
 MAX_CACHE_SIZE = 1000
@@ -73,6 +73,7 @@ MAX_IMAGE_SIZE = 512
 
 
 async def _notify_admin(bot, text: str):
+    """Отправляет уведомление админу в Telegram."""
     if not bot or not ADMIN_ID:
         return
     try:
@@ -82,6 +83,7 @@ async def _notify_admin(bot, text: str):
 
 
 async def _download_file(file_id: str, bot) -> bytes | None:
+    """Скачивает файл из Telegram по file_id, с кэшированием и лимитом."""
     if file_id in _file_cache:
         print(f"📁 Файл из кэша: {file_id[:20]}...")
         return _file_cache[file_id]
@@ -94,6 +96,7 @@ async def _download_file(file_id: str, bot) -> bytes | None:
         print(f"📥 Скачиваю файл {file_id[:20]}...")
         file = await bot.get_file(file_id)
         if not file.file_path:
+            print(f"⚠️ Нет file_path для {file_id[:20]}")
             return None
         url = file.file_path
         if not url.startswith('http'):
@@ -111,6 +114,7 @@ async def _download_file(file_id: str, bot) -> bytes | None:
 
 
 def _compress_image(img_bytes: bytes) -> bytes:
+    """Сжимает фото до 512px, JPEG 70%."""
     try:
         img = Image.open(io.BytesIO(img_bytes))
         if img.mode in ('RGBA', 'P', 'LA'):
@@ -128,6 +132,7 @@ def _compress_image(img_bytes: bytes) -> bytes:
 
 
 def _build_vision_prompt(knowledge: str, message_text: str) -> str:
+    """Общий промпт для классификации (текст + фото)."""
     return f"""Ты — ИИ-модератор чата "Шабашка DNR" (Донецк, Макеевка). Классифицируй сообщение.
 
 База знаний о канале:
@@ -155,6 +160,7 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 
 
 def _parse_json_response(text: str) -> dict | None:
+    """Извлекает JSON из ответа модели (умеет убирать ```json ... ```)."""
     if not text:
         return None
     text = text.strip()
@@ -181,7 +187,7 @@ def _parse_json_response(text: str) -> dict | None:
 
 
 def _check_links(text: str) -> dict | None:
-    """✅ Все ссылки КРОМЕ @username = COMMERCIAL."""
+    """Все ссылки КРОМЕ @username = COMMERCIAL."""
     if not text:
         return None
     m = URL_PATTERN.search(text) or DOMAIN_PATTERN.search(text)
@@ -194,7 +200,7 @@ def _check_links(text: str) -> dict | None:
 
 
 def _check_commercial(text: str) -> dict | None:
-    """✅ Финансовые схемы, продажа товаров, нетематические услуги = COMMERCIAL."""
+    """Финансовые схемы, продажа товаров, нетематические услуги = COMMERCIAL."""
     if not text:
         return None
     lower = text.lower()
@@ -214,7 +220,7 @@ def _check_commercial(text: str) -> dict | None:
 
 
 def _quick_service_check(text: str) -> dict | None:
-    """✅ Свои услуги + телефон = SERVICE (без ИИ)."""
+    """Свои услуги + телефон = SERVICE (без ИИ)."""
     if not text:
         return None
     lower = text.lower()
@@ -236,6 +242,7 @@ def _quick_service_check(text: str) -> dict | None:
 # ============================================================
 
 async def _classify_with_qwen(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
+    """Классификация фото через Qwen-VL (Alibaba DashScope)."""
     if not QWEN_API_KEY:
         return None
 
@@ -255,6 +262,7 @@ async def _classify_with_qwen(message_text: str, images: list[bytes], chat_id: i
         "Content-Type": "application/json"
     }
 
+    # ✅ Убрана несуществующая модель Qwen3.7-Plus
     models_to_try = ["qwen-vl-plus", "qwen-vl-max"]
 
     urls_to_try = [
@@ -271,13 +279,13 @@ async def _classify_with_qwen(message_text: str, images: list[bytes], chat_id: i
                 "max_tokens": 200
             }
             try:
-                print(f"🔍 Qwen Vision попытка (модель: {model_name})...")
+                print(f"🔍 Qwen Vision попытка (модель: {model_name}, url: {url.split('//')[1][:15]}...)...")
                 async with httpx.AsyncClient(timeout=30) as client:
                     resp = await client.post(url, json=payload, headers=headers)
 
                     if resp.status_code == 401:
                         print("⚠️ Ошибка авторизации (401). Пробую другой URL.")
-                        break
+                        break  # к следующему URL
 
                     if resp.status_code == 429:
                         print("⚠️ Qwen 429, пробую следующую модель...")
@@ -294,6 +302,7 @@ async def _classify_with_qwen(message_text: str, images: list[bytes], chat_id: i
                     result = _parse_json_response(text)
                     if result:
                         return result
+                    # ✅ ИСПРАВЛЕНО: continue вместо return None (фолбэк работает)
                     print("⚠️ Qwen вернул невалидный JSON, пробую дальше")
                     continue
             except Exception as e:
@@ -309,6 +318,7 @@ async def _classify_with_qwen(message_text: str, images: list[bytes], chat_id: i
 # ============================================================
 
 async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
+    """Классификация фото через Zhipu AI."""
     if not ZHIPU_API_KEY:
         return None
 
@@ -367,6 +377,7 @@ async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: 
                 result = _parse_json_response(text)
                 if result:
                     return result
+                # ✅ ИСПРАВЛЕНО: continue вместо return None
                 print("⚠️ Zhipu вернул невалидный JSON, пробую дальше")
                 continue
         except Exception as e:
@@ -382,6 +393,7 @@ async def _classify_with_zhipu(message_text: str, images: list[bytes], chat_id: 
 # ============================================================
 
 async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
+    """Классификация через Gemini Flash Vision (REST API, httpx)."""
     if not GEMINI_API_KEY:
         return None
 
@@ -408,7 +420,7 @@ async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id:
 
     for attempt, delay in enumerate([0, 5, 10], 1):
         try:
-            print(f"🔍 Gemini Vision попытка {attempt}...")
+            print(f"🔍 Gemini Vision попытка {attempt} (фото {len(images)} шт)...")
             async with httpx.AsyncClient(timeout=30) as client:
                 resp = await client.post(url, json=payload)
                 if resp.status_code == 429:
@@ -444,6 +456,7 @@ async def _classify_with_gemini(message_text: str, images: list[bytes], chat_id:
 # ============================================================
 
 async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) -> dict:
+    """Классификация через Groq (только текст, финальный fallback)."""
     knowledge = await get_channel_knowledge(chat_id)
 
     prompt = f"""Ты — ИИ-модератор чата "Шабашка DNR" (Донецк, Макеевка). Классифицируй сообщение.
@@ -495,11 +508,55 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 
 
 # ============================================================
+# 5) ИИ-проверка дубликатов (семантическая)
+# ============================================================
+
+async def is_duplicate_by_ai(new_text: str, old_texts: list) -> tuple:
+    """Сравнивает новое объявление со старыми по СМЫСЛУ, а не по точному тексту."""
+    if not new_text or not old_texts:
+        return (False, "")
+
+    old_list = "\n".join(f"{i+1}. {t}" for i, t in enumerate(old_texts[:10]))
+    prompt = f"""Ты — модератор доски объявлений. Определи, является ли НОВОЕ объявление дубликатом любого из СТАРЫХ.
+
+Правила:
+- Тот же смысл с добавленным/убранным телефоном, именем, мелкими правками = ДУБЛИКАТ.
+- Повторная публикация той же услуги/запроса = ДУБЛИКАТ.
+- Совершенно другая услуга или запрос = НЕ дубликат.
+
+СТАРЫЕ объявления:
+{old_list}
+
+НОВОЕ объявление: "{new_text}"
+
+Ответь СТРОГО в JSON-формате:
+{{"is_dup": true, "reason": "кратко"}} или {{"is_dup": false, "reason": "кратко"}}"""
+
+    try:
+        print("🧠 ИИ-проверка дубликата (Groq)...")
+        response = await asyncio.to_thread(
+            groq_client.chat.completions.create,
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,
+            response_format={"type": "json_object"}
+        )
+        data = json.loads(response.choices[0].message.content)
+        is_dup = bool(data.get("is_dup", False))
+        reason = data.get("reason", "")
+        print(f"🧠 ИИ-дубль: {is_dup} | {reason[:60]}")
+        return (is_dup, reason)
+    except Exception as e:
+        print(f"❌ Ошибка ИИ-проверки дубля: {e}")
+        return (False, "")
+
+
+# ============================================================
 # Главные функции классификации
 # ============================================================
 
 async def _classify_image(message_text: str, images: list[bytes], chat_id: int, bot=None) -> dict | None:
-    """Цепочка: Qwen -> Zhipu -> Gemini -> None"""
+    """Классификация фото. Цепочка: Qwen -> Zhipu -> Gemini -> None"""
     result = await _classify_with_qwen(message_text, images, chat_id, bot=bot)
     if result:
         print(f"🤖 Qwen Vision: {result['category']} | {result['reason']}")
