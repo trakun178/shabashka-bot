@@ -145,7 +145,6 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             return (True, "OK")
 
         # 2. Проверка по телефону (для SERVICE и SEARCH)
-        # Если кто-то сегодня уже публиковал пост с этим номером в этой же категории — это дубль
         if phone:
             dup_phone = supabase.table('published_posts').select('id')\
                 .eq('phone', phone)\
@@ -170,7 +169,6 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
 
         # 4. Лимиты и специфичные проверки дублей
         if category == 'SERVICE':
-            # Лимит: 1 услуга в день от одного пользователя
             posts = supabase.table('published_posts').select('id')\
                 .eq('user_id', user_id)\
                 .eq('post_type', 'SERVICE')\
@@ -181,8 +179,6 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
                 return (False, "Лимит: 1 услуга (SERVICE) в день")
         
         elif category == 'SEARCH':
-            # Для SEARCH лимита НЕТ! 
-            # Но если прислали точно такой же текст, и в нем есть контакт (@ или тел), то это дубль
             if text and len(text.strip()) > 10 and ('@' in text or phone):
                 dup_search = supabase.table('published_posts').select('id')\
                     .eq('post_text', text)\
@@ -538,6 +534,11 @@ async def handle_album(chat_id, messages, user_id, username, context):
             traceback.print_exc()
 
     else:
+        # Если категория не SERVICE и не SEARCH — меняем на COMMERCIAL и отправляем админу
+        if category != 'COMMERCIAL':
+            category = 'COMMERCIAL'
+            reason = "Переведено в COMMERCIAL (требует проверки)"
+            
         try:
             message_ids = [msg.message_id for msg in messages]
             forwarded_to_admin = await context.bot.forward_messages(
@@ -640,6 +641,11 @@ async def process_single_message(message, user_id, username, text, media_type, f
             print(f"❌ Ошибка пересылки: {e}")
 
     else:
+        # Если категория не SERVICE и не SEARCH — меняем на COMMERCIAL и отправляем админу
+        if category != 'COMMERCIAL':
+            category = 'COMMERCIAL'
+            reason = "Переведено в COMMERCIAL (требует проверки)"
+            
         keyboard = [
             [
                 InlineKeyboardButton("✅ Опубликовать", callback_data=f"approve_{message.chat_id}_{message.message_id}"),

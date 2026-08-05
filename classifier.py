@@ -94,19 +94,18 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 КАТЕГОРИИ:
 - SERVICE: человек предлагает свои услуги (мастер, ремонт, ногти, перевозки, уборка и т.д.). Если на фото или в тексте есть прайс-лист на УСЛУГИ, цены, номера телефонов для заказа услуги = SERVICE.
 - SEARCH: человек ищет мастера или работника.
-- COMMERCIAL: сторонняя реклама, спам, реклама других Telegram-каналов, продажа ТОВАРОВ (продам квартиру, машину, телефон), ссылки. 
-- OTHER: прочее (болтовня, мемы).
+- COMMERCIAL: всё остальное. Сторонняя реклама, спам, реклама других Telegram-каналов, продажа ТОВАРОВ (продам квартиру, машину, телефон), ссылки, болтовня, мемы, непонятные тексты.
 
 ВАЖНО:
 - Любые услуги (даже с указанием цен и контактов) = SERVICE.
 - Если на фото видны выполненные работы (ремонт, строительство, маникюр и т.д.) = SERVICE.
-- Если на фото рекламный баннер сторонней компании, логотип, прайс на ТОВАРЫ = COMMERCIAL.
+- Если на фото рекламный баннер сторонней компании, логотип, прайс на ТОВАРЫ, мемы, просто картинки = COMMERCIAL.
 - Фото инструментов, рабочих процессов, грузовиков для перевозок = SERVICE.
 
 Сообщение: "{message_text or '(фото без текста)'}"
 
 Ответь СТРОГО в JSON-формате:
-{{"category": "SERVICE|SEARCH|COMMERCIAL|OTHER", "reason": "краткое объяснение"}}"""
+{{"category": "SERVICE|SEARCH|COMMERCIAL", "reason": "краткое объяснение"}}"""
 
 
 def _parse_json_response(text: str) -> dict | None:
@@ -119,8 +118,12 @@ def _parse_json_response(text: str) -> dict | None:
         text = text.strip()
     try:
         parsed = json.loads(text)
+        category = parsed.get("category", "COMMERCIAL")
+        # Защита: если ИИ ошибся и выдал OTHER или что-то иное, меняем на COMMERCIAL
+        if category not in ["SERVICE", "SEARCH", "COMMERCIAL"]:
+            category = "COMMERCIAL"
         return {
-            "category": parsed.get("category", "OTHER"),
+            "category": category,
             "reason": parsed.get("reason", "")
         }
     except json.JSONDecodeError:
@@ -364,19 +367,18 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 КАТЕГОРИИ:
 - SERVICE: человек предлагает свои услуги (мастер, ремонт, ногти, перевозки и т.д.). Даже если он пишет цены и номер телефона — это SERVICE.
 - SEARCH: человек ищет мастера или работника.
-- COMMERCIAL: сторонняя реклама, спам, реклама других каналов, продажа ТОВАРОВ (продам квартиру, машину). Платные объявления о продаже = COMMERCIAL.
-- OTHER: прочее (болтовня, вопросы, спам).
+- COMMERCIAL: всё остальное. Сторонняя реклама, спам, реклама других каналов, продажа ТОВАРОВ (продам квартиру, машину). Платные объявления о продаже, болтовня, мемы = COMMERCIAL.
 
 ВАЖНО:
 - Любые ссылки (t.me, http, www, @username) = COMMERCIAL.
 - Слова про продажу ТОВАРОВ (продам машину, куплю телефон) = COMMERCIAL.
 - Услуги мастеров, перевозки, ремонт (даже с ценами) = SERVICE.
-- Если текст "(фото без текста)" — это значит фото не удалось проанализировать. Поставь OTHER.
+- Если текст "(фото без текста)" — это значит фото не удалось проанализировать. Поставь COMMERCIAL.
 
 Сообщение: "{message_text}"
 
 Ответь СТРОГО в JSON-формате:
-{{"category": "SERVICE|SEARCH|COMMERCIAL|OTHER", "reason": "краткое объяснение"}}
+{{"category": "SERVICE|SEARCH|COMMERCIAL", "reason": "краткое объяснение"}}
     """
     try:
         print(f"🔍 Groq Text (llama-3.3-70b)...")
@@ -391,14 +393,19 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
             response_format={"type": "json_object"}
         )
         result = json.loads(response.choices[0].message.content)
-        print(f"📩 Groq Text: {result.get('category')} | {result.get('reason', '')[:60]}")
+        
+        category = result.get("category", "COMMERCIAL")
+        if category not in ["SERVICE", "SEARCH", "COMMERCIAL"]:
+            category = "COMMERCIAL"
+            
+        print(f"📩 Groq Text: {category} | {result.get('reason', '')[:60]}")
         return {
-            "category": result.get("category", "OTHER"),
+            "category": category,
             "reason": result.get("reason", "")
         }
     except Exception as e:
         print(f"❌ Groq Text ошибка: {e}")
-        return {"category": "OTHER", "reason": f"Ошибка ИИ: {e}"}
+        return {"category": "COMMERCIAL", "reason": f"Ошибка ИИ: {e}"}
 
 
 # ============================================================
