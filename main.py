@@ -18,7 +18,6 @@ from schedule import is_working_hours, notify_schedule_change, MOSCOW_TZ
 
 load_dotenv()
 
-# === ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ ===
 BOT_TOKEN = os.getenv('BOT_TOKEN') or ''
 SUPABASE_URL = os.getenv('SUPABASE_URL') or ''
 SUPABASE_KEY = os.getenv('SUPABASE_KEY') or ''
@@ -36,10 +35,9 @@ else:
     MESSAGE_CHANNEL_ID = int(str(TARGET_CHANNEL_ID).replace("-100", "-207", 1))
 
 if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID]):
-    raise ValueError("❌ Не все переменные окружения установлены! Проверьте .env")
+    raise ValueError("❌ Не все переменные окружения установлены!")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-
 MSK = pytz_timezone('Europe/Moscow')
 
 PHONE_PATTERN = re.compile(r'(\+?3?8?\s?[\(]?\d{3}[\)]?\s?\d{3}[\s\-]?\d{2}[\s\-]?\d{2})')
@@ -53,35 +51,6 @@ ADMIN_KEYWORDS = [
 PRICE_KEYWORDS = ["сколько стоит", "можно разместить", "цена", "стоит разместить", "как опубликовать", "как добавить", "реклама"]
 DIALOG_KEYWORDS = ["здравствуйте", "привет", "добрый день", "добрый вечер", "доброе утро", "здравствуй", "ку", "хай", "здаров"]
 
-# Короткие бессмысленные слова (спам-фильтр)
-JUNK_WORDS = [
-    'ок', 'окей', 'спс', 'спасибо', 'да', 'нет', 'ага', 'угу', 'норм',
-    'понял', 'понятно', 'ясно', 'ладно', 'хорошо', 'ок', '+', 'плюс',
-    'подпишись', 'подпишись на', 'подписка'
-]
-
-# Регулярка для обнаружения эмодзи
-EMOJI_PATTERN = re.compile(
-    "["
-    "\U0001F600-\U0001F64F"  # emoticons
-    "\U0001F300-\U0001F5FF"  # symbols & pictographs
-    "\U0001F680-\U0001F6FF"  # transport & map symbols
-    "\U0001F1E0-\U0001F1FF"  # flags
-    "\U00002702-\U000027B0"
-    "\U000024C2-\U0001F251"
-    "\U0001f926-\U0001f937"
-    "\U00010000-\U0010ffff"
-    "\u2640-\u2642"
-    "\u2600-\u2B55"
-    "\u200d"
-    "\u23cf"
-    "\u23e9"
-    "\u231a"
-    "\ufe0f"
-    "\u3030"
-    "]+", flags=re.UNICODE
-)
-
 WORK_LOCK_HOURS = 24
 DELAY_SECONDS = 60
 
@@ -91,101 +60,51 @@ album_review_cache = {}
 single_review_cache = {}
 
 
-# === ФИЛЬТРЫ МУСОРА ===
-
-def is_only_emoji(text: str) -> bool:
-    """Проверяет, состоит ли сообщение ТОЛЬКО из эмодзи и пробелов."""
-    if not text or not text.strip():
-        return False
-    # Удаляем все эмодзи
-    cleaned = EMOJI_PATTERN.sub('', text).strip()
-    # Удаляем пробелы и знаки препинания
-    cleaned = re.sub(r'[\s\.\!\?\,\;\:]+', '', cleaned)
-    return len(cleaned) == 0 and len(text.strip()) > 0
-
-
-def is_short_junk(text: str) -> bool:
-    """Проверяет короткое бессмысленное сообщение."""
-    if not text:
-        return False
-    lower = text.strip().lower().rstrip('.!?')
-    # Сообщение короче 15 символов и состоит из junk-слов
-    if len(text.strip()) < 15:
-        for word in JUNK_WORDS:
-            if lower == word or lower.startswith(word + ' ') or lower.endswith(' ' + word):
-                return True
-    return False
-
-
-def is_junk_media(message) -> bool:
-    """Проверяет медиа без смысла: стикер, гиф, кружок, голосовое без текста."""
-    text = (message.text or message.caption or "").strip()
-    # Если есть текст — не мусор
-    if text:
-        return False
-    # Если только стикер, гиф, кружок, голосовое — мусор
-    if any([
-        getattr(message, 'sticker', None),
-        getattr(message, 'animation', None),
-        getattr(message, 'video_note', None),
-        getattr(message, 'voice', None),
-    ]):
-        return True
-    return False
-
-
+# === ИСПРАВЛЕННАЯ ПРОВЕРКА СЛУЖЕБНЫХ СООБЩЕНИЙ ===
 async def is_service_message(message) -> bool:
-    """Фильтр служебных и системных сообщений."""
+    """Проверяет только СИСТЕМНЫЕ события (вход/выход, пин, голосование).
+    НЕ трогает caption фото/видео — там может быть нормальный текст объявления!"""
     try:
-        if any([
-            getattr(message, 'new_chat_members', None),
-            getattr(message, 'left_chat_member', None),
-            getattr(message, 'new_chat_title', None),
-            getattr(message, 'new_chat_photo', None),
-            getattr(message, 'delete_chat_photo', None),
-            getattr(message, 'pinned_message', None),
-            getattr(message, 'voice_chat_started', None),
-            getattr(message, 'voice_chat_ended', None),
-            getattr(message, 'voice_chat_members_invited', None),
-            getattr(message, 'group_chat_created', None),
-            getattr(message, 'supergroup_chat_created', None),
-            getattr(message, 'migrate_from_chat_id', None),
-            getattr(message, 'migrate_to_chat_id', None),
-            getattr(message, 'successful_payment', None),
-            getattr(message, 'invoice', None),
-            getattr(message, 'forum_topic_created', None),
-            getattr(message, 'forum_topic_closed', None),
-            getattr(message, 'forum_topic_reopened', None),
-            getattr(message, 'forum_topic_edited', None),
-            getattr(message, 'general_forum_topic_hidden', None),
-            getattr(message, 'general_forum_topic_unhidden', None),
-            getattr(message, 'video_chat_scheduled', None),
-            getattr(message, 'video_chat_started', None),
-            getattr(message, 'video_chat_ended', None),
-            getattr(message, 'video_chat_participants_invited', None),
-            getattr(message, 'web_app_data', None),
-            getattr(message, 'message_auto_delete_timer_changed', None),
-            getattr(message, 'proximity_alert_triggered', None),
-            getattr(message, 'users_shared', None),
-            getattr(message, 'chat_shared', None),
-            getattr(message, 'boost_added', None),
-            getattr(message, 'giveaway', None),
-            getattr(message, 'giveaway_created', None),
-            getattr(message, 'giveaway_winners', None),
-            getattr(message, 'giveaway_completed', None),
-        ]):
-            return True
-
-        text = (message.text or message.caption or "").lower()
-        for kw in ADMIN_KEYWORDS:
-            if kw in text:
+        # Проверяем ТОЛЬКО системные события (атрибуты Telegram)
+        system_attrs = [
+            'new_chat_members', 'left_chat_member', 'new_chat_title',
+            'new_chat_photo', 'delete_chat_photo', 'pinned_message',
+            'voice_chat_started', 'voice_chat_ended', 'voice_chat_members_invited',
+            'group_chat_created', 'supergroup_chat_created',
+            'migrate_from_chat_id', 'migrate_to_chat_id',
+            'successful_payment', 'invoice',
+            'forum_topic_created', 'forum_topic_closed',
+            'forum_topic_reopened', 'forum_topic_edited',
+            'video_chat_scheduled', 'video_chat_started',
+            'video_chat_ended', 'video_chat_participants_invited',
+            'web_app_data', 'message_auto_delete_timer_changed',
+            'proximity_alert_triggered', 'users_shared', 'chat_shared',
+            'boost_added', 'giveaway', 'giveaway_created',
+            'giveaway_winners', 'giveaway_completed'
+        ]
+        
+        for attr in system_attrs:
+            if getattr(message, attr, None):
                 return True
+        
+        # Для ТЕКСТОВЫХ сообщений (без фото/видео) проверяем admin keywords
+        # НО НЕ для медиа-сообщений!
+        has_media = any([
+            getattr(message, 'photo', None),
+            getattr(message, 'video', None),
+            getattr(message, 'document', None),
+            getattr(message, 'animation', None),
+        ])
+        
+        if not has_media:
+            text = (message.text or "").lower()
+            for kw in ADMIN_KEYWORDS:
+                if kw in text:
+                    return True
     except Exception:
         pass
     return False
 
-
-# === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
 
 def get_message_content(message) -> tuple:
     text = message.text or message.caption or ""
@@ -400,20 +319,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = message.from_user
     sender_chat = getattr(message, 'sender_chat', None)
 
-    # ===== ФИЛЬТР 1: КОММЕНТАРИИ (ответы на сообщения) =====
+    # ===== ФИЛЬТР 1: КОММЕНТАРИИ =====
     if getattr(message, 'reply_to_message', None):
-        print(f"💬 [ИГНОР] Комментарий (ответ на сообщение)")
+        print("💬 [ИГНОР] Комментарий (ответ на сообщение)")
         return
 
-    # ===== ФИЛЬТР 2: ПРОВЕРКА ИСТОЧНИКА =====
+    # ===== ФИЛЬТР 2: ИСТОЧНИК =====
     if chat_id == SOURCE_CHAT_ID:
         print(f"📍 Сообщение из ГРУППЫ (chat_id={chat_id})")
-        # Игнорируем посты канала в группе (защита от круговорота)
         if sender_chat and sender_chat.id == TARGET_CHANNEL_ID:
             print(f"🔄 [ИГНОР] Пост от имени канала в группе (sender_chat={sender_chat.id})")
             return
-        # Игнорируем пересланные сообщения в группе
-        if getattr(message, 'forward_origin', None) or getattr(message, 'forward_from', None):
+        if getattr(message, 'forward_origin', None):
             print(f"🔄 [ИГНОР] Пересланное сообщение в группе")
             return
     elif chat_id == TARGET_CHANNEL_ID or chat_id == MESSAGE_CHANNEL_ID:
@@ -429,7 +346,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ===== ФИЛЬТР 4: БОТЫ =====
     if not user:
-        print(f"⚙️ [ИГНОР] Нет from_user")
+        print(f"⚠️ [ИГНОР] Нет from_user")
         return
     if user.is_bot:
         print(f"🤖 [ИГНОР] Сообщение от бота (@{user.username or user.id})")
@@ -440,24 +357,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     first_name = user.first_name or "друг"
     text, media_type, file_id = get_message_content(message)
 
-    # ===== ФИЛЬТР 5: МЕДИА-МУСОР (стикеры, гифки, кружки, голосовые БЕЗ текста) =====
-    if is_junk_media(message):
-        print(f"🗑 [ИГНОР] Медиа без текста (стикер/гиф/кружок/голос)")
-        return
+    # ===== ВАЖНО: логируем ЧТО получили =====
+    print(f"📥 ПОЛУЧЕНО: user={username or user_id}, text_len={len(text)}, media={media_type}, file_id={'YES' if file_id else 'NO'}")
 
-    # ===== ФИЛЬТР 6: ТОЛЬКО ЭМОДЗИ =====
-    if text and is_only_emoji(text):
-        print(f"😂 [ИГНОР] Сообщение только из эмодзи: {text[:30]}")
-        return
-
-    # ===== ФИЛЬТР 7: КОРОТКИЕ БЕССМЫСЛЕННЫЕ СООБЩЕНИЯ (ок, спс и т.д.) =====
-    if text and is_short_junk(text):
-        print(f"🗑 [ИГНОР] Короткое бессмысленное: {text[:30]}")
-        return
-
-    # ===== ФИЛЬТР 8: ПУСТЫЕ СООБЩЕНИЯ =====
+    # ===== ФИЛЬТР 5: ПУСТЫЕ СООБЩЕНИЯ =====
     if not text and not file_id:
-        print(f"⚠️ [ИГНОР] Пустое сообщение")
+        print(f"⚠️ [ИГНОР] Пустое сообщение (нет ни текста, ни медиа)")
         return
 
     # ===== СПЕЦИАЛЬНАЯ ЛОГИКА ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ КАНАЛУ =====
