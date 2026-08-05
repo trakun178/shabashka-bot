@@ -16,6 +16,12 @@ GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
 ZHIPU_API_KEY = os.getenv('ZHIPU_API_KEY', '')
 QWEN_API_KEY = os.getenv('QWEN_API_KEY', '')
 
+# Регулярка для поиска ссылок (возвращаем!)
+URL_PATTERN = re.compile(
+    r'(https?://\S+|www\.\S+|t\.me/\S+|tg://\S+|@\w{4,}|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\S*)',
+    re.IGNORECASE
+)
+
 # Кэш для файла_id → bytes
 _file_cache = {}
 MAX_IMAGE_SIZE = 512
@@ -362,7 +368,6 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 - COMMERCIAL: всё остальное. Сторонняя реклама, спам, реклама других каналов, продажа ТОВАРОВ (продам квартиру, машину). Платные объявления о продаже, болтовня, мемы = COMMERCIAL.
 
 ВАЖНО:
-- Любые ссылки (t.me, http, www, @username) = COMMERCIAL.
 - Слова про продажу ТОВАРОВ (продам машину, куплю телефон) = COMMERCIAL.
 - Услуги мастеров, перевозки, ремонт (даже с ценами) = SERVICE.
 - Если текст "(фото без текста)" — это значит фото не удалось проанализировать. Поставь COMMERCIAL.
@@ -434,6 +439,13 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
     Если есть фото — Qwen -> Zhipu -> Gemini -> Groq Text.
     Если нет — Groq текст.
     """
+    # ЖЕСТКАЯ ПРОВЕРКА: Если есть ссылка — всегда COMMERCIAL (на проверку админу)
+    if message_text and URL_PATTERN.search(message_text):
+        return {
+            "category": "COMMERCIAL",
+            "reason": f"Обнаружена ссылка: {URL_PATTERN.search(message_text).group(0)}"
+        }
+
     # Если есть фото — пробуем Vision API
     if file_id and bot:
         print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем Vision API")
@@ -458,6 +470,13 @@ async def classify_album(combined_text: str, messages: list, chat_id: int, bot) 
     Классификация альбома — 1 фото через vision.
     Qwen -> Zhipu -> Gemini -> текст.
     """
+    # ЖЕСТКАЯ ПРОВЕРКА: Если есть ссылка — всегда COMMERCIAL (на проверку админу)
+    if combined_text and URL_PATTERN.search(combined_text):
+        return {
+            "category": "COMMERCIAL",
+            "reason": f"Обнаружена ссылка: {URL_PATTERN.search(combined_text).group(0)}"
+        }
+
     # Vision API — 1 фото из альбома
     if bot:
         for msg in messages:
