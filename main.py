@@ -13,7 +13,7 @@ from supabase import create_client
 from pytz import timezone as pytz_timezone
 
 from knowledge import learn_channel_knowledge, get_channel_knowledge
-from classifier import classify_message, classify_album
+from classifier import classify_message, classify_album, is_duplicate_by_ai
 from schedule import is_working_hours, notify_schedule_change, MOSCOW_TZ
 
 load_dotenv()
@@ -41,7 +41,7 @@ if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID])
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 MSK = pytz_timezone('Europe/Moscow')
 
-# ✅ НОВАЯ регулярка телефона: ловит +7999..., +7 949 478-32-54, 8999..., +380...
+# ✅ Телефон: ловит +7999..., +7 949 478-32-54, 8999..., +380...
 PHONE_PATTERN = re.compile(r'(\+\d[\d\s\-\(\)]{6,17}\d|\b8[\d\s\-\(\)]{9,15}\d)')
 
 ADMIN_KEYWORDS = [
@@ -50,9 +50,7 @@ ADMIN_KEYWORDS = [
     'мут', 'тишина', 'ограничение', 'удалено'
 ]
 
-# Вопросы о цене/размещении для ЛС канала
 PRICE_KEYWORDS = ["сколько стоит", "можно разместить", "цена", "стоит разместить", "как опубликовать", "как добавить", "реклама"]
-# Узкий список для ГРУППЫ (только явные вопросы, чтобы не задеть объявления)
 PRICE_QUESTION_KEYWORDS = [
     "сколько стоит разместить", "сколько стоит объявление", "сколько стоит реклама",
     "можно разместить", "как опубликовать", "как добавить объявление",
@@ -60,14 +58,11 @@ PRICE_QUESTION_KEYWORDS = [
 ]
 DIALOG_KEYWORDS = ["здравствуйте", "привет", "добрый день", "добрый вечер", "доброе утро", "здравствуй", "ку", "хай", "здаров"]
 
-# Короткие бессмысленные сообщения
 JUNK_WORDS = [
     'ок', 'окей', 'спс', 'спасибо', 'да', 'нет', 'ага', 'угу', 'норм',
-    'понял', 'понятно', 'ясно', 'ладно', 'хорошо', '+', 'плюс', 'минус',
-    'ок.', 'ок!', 'да.', 'нет.', '👍', '', ''
+    'понял', 'понятно', 'ясно', 'ладно', 'хорошо', '+', 'плюс', 'минус'
 ]
 
-# Регулярка для эмодзи
 EMOJI_PATTERN = re.compile(
     "["
     "\U0001F600-\U0001F64F"
@@ -101,7 +96,6 @@ single_review_cache = {}
 # === ФИЛЬТРЫ МУСОРА ===
 
 def is_only_emoji(text: str) -> bool:
-    """Сообщение состоит ТОЛЬКО из эмодзи/смайликов."""
     if not text or not text.strip():
         return False
     cleaned = EMOJI_PATTERN.sub('', text).strip()
@@ -110,7 +104,6 @@ def is_only_emoji(text: str) -> bool:
 
 
 def is_short_junk(text: str) -> bool:
-    """Короткое бессмысленное: ок / спс / + и т.п."""
     if not text:
         return False
     lower = text.strip().lower().rstrip('.!?')
@@ -120,7 +113,6 @@ def is_short_junk(text: str) -> bool:
 
 
 def is_junk_media(message) -> bool:
-    """Стикеры — всегда; GIF/кружки/голосовые — если без текста."""
     if getattr(message, 'sticker', None):
         return True
     text = (message.text or message.caption or "").strip()
@@ -136,7 +128,6 @@ def is_junk_media(message) -> bool:
 
 
 async def is_service_message(message) -> bool:
-    """Системные события. Для медиа НЕ проверяем caption по словам."""
     try:
         system_attrs = [
             'new_chat_members', 'left_chat_member', 'new_chat_title',
@@ -197,17 +188,29 @@ def get_message_content(message) -> tuple:
 
 
 async def extract_phone(text: str) -> str:
-    """✅ Извлекает телефон и НОРМАЛИЗУЕТ до цифр: 79494783254."""
+    """Извлекает телефон и нормализует до цифр: 79494783254."""
     if not text:
         return ""
     match = PHONE_PATTERN.search(text)
     if not match:
         return ""
     digits = re.sub(r'\D', '', match.group(1))
-    # 8999... → 7999...
     if len(digits) == 11 and digits.startswith('8'):
         digits = '7' + digits[1:]
     return digits
+
+
+def normalize_text(text: str) -> str:
+    """✅ Убирает телефоны, @username, ссылки, знаки — оставляет чистый смысл."""
+    if not text:
+        return ""
+    t = text.lower()
+    t = PHONE_PATTERN.sub(' ', t)
+    t = re.sub(r'@[a-zA-Z0-9_]+', ' ', t)
+    t = re.sub(r'https?://\S+|www\.\S+|t\.me/\S+|tg://\S+', ' ', t)
+    t = re.sub(r'[^a-zа-яё0-9\s]', ' ', t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
 
 
 async def check_duplicate_today(user_id: int, username: str, phone: str, text: str, file_id: str = None, category: str = "") -> tuple:
@@ -216,7 +219,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
 
     try:
-        # ✅ 1. Дубликат ТЕКСТА — для SERVICE и SEARCH, БЕЗ требования телефона
+        # 1. Точный дубликат текста (SERVICE и SEARCH)
         if category in ['SERVICE', 'SEARCH'] and text and len(text.strip()) > 10:
             dup_text = supabase.table('published_posts').select('id')\
                 .eq('post_text', text)\
@@ -229,7 +232,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
         if category not in ['SERVICE', 'SEARCH']:
             return (True, "OK")
 
-        # 2. Дубликат по телефону (нормализованный)
+        # 2. Дубликат по телефону
         if phone:
             dup_phone = supabase.table('published_posts').select('id')\
                 .eq('phone', phone)\
@@ -252,7 +255,34 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             except Exception:
                 pass
 
-        # 4. Лимит: 1 SERVICE в день
+        # ✅ 4. УМНЫЕ ДУБЛИ: нормализация + ИИ-семантика (по постам этого пользователя)
+        if text and len(text.strip()) > 10:
+            norm_new = normalize_text(text)
+            try:
+                user_posts = supabase.table('published_posts').select('post_text')\
+                    .eq('user_id', user_id)\
+                    .in_('post_type', ['SERVICE', 'SEARCH'])\
+                    .gte('published_at', today_start.isoformat())\
+                    .lte('published_at', now_msk.isoformat())\
+                    .limit(10)\
+                    .execute()
+                old_texts = [p['post_text'] for p in (user_posts.data or []) if p.get('post_text')]
+            except Exception:
+                old_texts = []
+
+            # 4a. Совпадение нормализованного текста (тот же текст без контактов)
+            if norm_new:
+                for old in old_texts:
+                    if normalize_text(old) == norm_new:
+                        return (False, "Дубликат: тот же текст без контактов")
+
+            # 4b. ИИ-семантика (смысл, а не точный текст)
+            if old_texts and norm_new:
+                is_dup, ai_reason = await is_duplicate_by_ai(text, old_texts)
+                if is_dup:
+                    return (False, f"ИИ: дубликат объявления ({ai_reason[:60]})")
+
+        # 5. Лимит: 1 SERVICE в день
         if category == 'SERVICE':
             posts = supabase.table('published_posts').select('id')\
                 .eq('user_id', user_id)\
@@ -339,7 +369,7 @@ class FakeMessage:
 
 
 async def save_post_to_db(message, forwarded, user_id, username, phone, text, category, media_type, file_id):
-    """✅ Явно пишем published_at — иначе дубли не находятся!"""
+    """Явно пишем published_at — иначе дубли не находятся!"""
     _msg = message or forwarded
     post_data = {
         'message_id': _msg.message_id if _msg else 0,
@@ -349,7 +379,7 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text, ca
         'phone': phone,
         'post_text': text,
         'post_type': category,
-        'published_at': datetime.now(MSK).isoformat(),  # ← КЛЮЧЕВОЕ
+        'published_at': datetime.now(MSK).isoformat(),
     }
 
     try:
@@ -390,12 +420,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = message.from_user
     sender_chat = getattr(message, 'sender_chat', None)
 
-    # ФИЛЬТР: комментарии
     if getattr(message, 'reply_to_message', None):
         print("💬 [ИГНОР] Комментарий (ответ)")
         return
 
-    # ФИЛЬТР: источник
     if chat_id == SOURCE_CHAT_ID:
         print("   📍 Сообщение из ГРУППЫ")
         if sender_chat and sender_chat.id == TARGET_CHANNEL_ID:
@@ -410,12 +438,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"❌ [ИГНОР] Неизвестный chat_id: {chat_id}")
         return
 
-    # ФИЛЬТР: системные
     if await is_service_message(message):
         print("⚙️ [ИГНОР] Служебное сообщение")
         return
 
-    # ФИЛЬТР: боты
     if not user:
         print("⚠️ [ИГНОР] Нет from_user")
         return
@@ -428,17 +454,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     first_name = user.first_name or "друг"
     text, media_type, file_id = get_message_content(message)
 
-    # ФИЛЬТР: стикеры / GIF / кружки / голосовые без текста
     if is_junk_media(message):
         print(f"🗑 [ИГНОР] Мусорное медиа: {media_type}")
         return
 
-    # ФИЛЬТР: только эмодзи
     if text and is_only_emoji(text):
         print(f"😂 [ИГНОР] Только эмодзи: {text[:30]}")
         return
 
-    # ФИЛЬТР: короткие ок/спс/+
     if text and is_short_junk(text):
         print(f"🗑 [ИГНОР] Короткое бессмысленное: {text[:30]}")
         return
@@ -449,7 +472,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lower_text = (text or "").lower()
 
-    # ✅ Вопросы о цене — и в ГРУППЕ, и в ЛС
+    # Вопросы о цене — и в ГРУППЕ, и в ЛС
     if chat_id == MESSAGE_CHANNEL_ID:
         if any(kw in lower_text for kw in PRICE_KEYWORDS):
             reply_text = f"Здравствуйте, {first_name}! Пришлите, пожалуйста, ваше объявление или пост (текстом или фото)."
@@ -479,7 +502,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"💬 Ответили на вопрос о цене (группа): {user_id}")
             return
 
-    # ЛС: диалоги/приветствия
     if chat_id == MESSAGE_CHANNEL_ID:
         is_media = bool(file_id)
         is_short_dialog = len(lower_text) < 30 and any(kw in lower_text for kw in DIALOG_KEYWORDS)
@@ -510,7 +532,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 print(f"❌ Ошибка пересылки диалога: {e}")
             return
 
-    # АЛЬБОМЫ
     media_group_id = getattr(message, 'media_group_id', None)
 
     if media_group_id:
