@@ -92,6 +92,54 @@ ALBUM_CACHE_TTL = 90
 album_review_cache = {}
 single_review_cache = {}
 
+# ============================================================
+# ✅ ВОПРОСЫ О ПУБЛИКАЦИИ/ЦЕНЕ — НИКОГДА не публикуются автоматически
+# ============================================================
+META_QUESTION_PATTERNS = [
+    r"как\s*(можно\s*)?(опубликовать|разместить|подать|добавить)",
+    r"как\s*(мне\s*)?(сделать|создать)\s*объявлени",
+    r"(сколько|какая|кака|какой|почем)\w*\s*(стоит|стоимость|цена)",
+    r"стоимость\s*(объявлени|публикаци|размещени)",
+    r"можно\s*(ли\s*)?(опубликовать|разместить)",
+    r"хочу\s*(разместить|опубликовать)",
+    r"подскажите.*?(опубликовать|разместить|стоимость|цена)",
+]
+
+# Слова, которые означают реальное объявление (не дают фильтру вопросов сработать зря)
+OFFER_WORDS = [
+    "ищу", "требуется", "нужен", "нужна", "найму", "ваканс",
+    "услуг", "ремонт", "монтаж", "перевоз", "груз", "уборк",
+    "кладк", "штукатур", "электрик", "сантехник", "свар", "кровл",
+    "делаю", "выполняю", "предлагаю", "занимаюсь", "бригада", "мастер"
+]
+
+
+def is_meta_question(text: str) -> bool:
+    """Вопрос о публикации/цене объявления — это НЕ объявление."""
+    if not text:
+        return False
+    lower = text.lower()
+    for pat in META_QUESTION_PATTERNS:
+        if re.search(pat, lower):
+            return True
+    return False
+
+
+def is_question_without_offer(text: str) -> bool:
+    """Вопрос с «?», без телефона и без маркеров объявления."""
+    if not text:
+        return False
+    t = text.strip()
+    if not (t.endswith('?') or t.endswith('?!') or t.endswith('?..')):
+        return False
+    if PHONE_PATTERN.search(t):
+        return False
+    lower = t.lower()
+    if any(w in lower for w in OFFER_WORDS):
+        return False
+    q_words = ["как", "сколько", "какая", "какой", "можно", "где", "подскажите", "почем"]
+    return any(w in lower for w in q_words)
+
 
 # === ФИЛЬТРЫ МУСОРА ===
 
@@ -468,6 +516,36 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not text and not file_id:
         print("⚠️ [ИГНОР] Пустое сообщение")
+        return
+
+        # ✅ ЗАЩИТА: вопросы о публикации/цене НЕ публикуются (работает и в группе, и в ЛС)
+    if text and not file_id and (is_meta_question(text) or is_question_without_offer(text)):
+        print(f"❓ [ВОПРОС] Это вопрос, а не объявление: {text[:60]}")
+        try:
+            if chat_id == MESSAGE_CHANNEL_ID:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    reply_to_message_id=message.message_id,
+                    text=f"Здравствуйте, {first_name}! Пришлите, пожалуйста, ваше объявление (текстом или фото) — я передам его на публикацию. Администратор ответит вам по цене и условиям лично."
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    reply_to_message_id=message.message_id,
+                    text=f"Здравствуйте, {first_name}! По вопросам публикации и стоимости объявлений — напишите в личные сообщения канала."
+                )
+            await context.bot.forward_message(
+                chat_id=ADMIN_USER_ID,
+                from_chat_id=chat_id,
+                message_id=message.message_id
+            )
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\nТекст: {text[:150]}\n<i>Бот НЕ опубликовал это в канал.</i>",
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            print(f"❌ Ошибка обработки вопроса: {e}")
         return
 
     lower_text = (text or "").lower()
