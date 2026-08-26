@@ -1,5 +1,6 @@
 import os
 import re
+import html as html_lib
 import asyncio
 import time as time_module
 from datetime import datetime, date, timedelta, time as dt_time
@@ -84,17 +85,7 @@ EMOJI_PATTERN = re.compile(
     "]+", flags=re.UNICODE
 )
 
-WORK_LOCK_HOURS = 24
-DELAY_SECONDS = 60
-
-album_cache = {}
-ALBUM_CACHE_TTL = 90
-album_review_cache = {}
-single_review_cache = {}
-
-# ============================================================
-# ✅ ВОПРОСЫ О ПУБЛИКАЦИИ/ЦЕНЕ — НИКОГДА не публикуются автоматически
-# ============================================================
+# ✅ ВОПРОСЫ О ПУБЛИКАЦИИ/ЦЕНЕ — никогда не публикуются автоматически
 META_QUESTION_PATTERNS = [
     r"как\s*(можно\s*)?(опубликовать|разместить|подать|добавить)",
     r"как\s*(мне\s*)?(сделать|создать)\s*объявлени",
@@ -105,7 +96,6 @@ META_QUESTION_PATTERNS = [
     r"подскажите.*?(опубликовать|разместить|стоимость|цена)",
 ]
 
-# Слова, которые означают реальное объявление (не дают фильтру вопросов сработать зря)
 OFFER_WORDS = [
     "ищу", "требуется", "нужен", "нужна", "найму", "ваканс",
     "услуг", "ремонт", "монтаж", "перевоз", "груз", "уборк",
@@ -113,32 +103,14 @@ OFFER_WORDS = [
     "делаю", "выполняю", "предлагаю", "занимаюсь", "бригада", "мастер"
 ]
 
+WORK_LOCK_HOURS = 24
+DELAY_SECONDS = 60
+AUTO_PUBLISH_CONFIDENCE = 85  # 🎯 порог автопубликации
 
-def is_meta_question(text: str) -> bool:
-    """Вопрос о публикации/цене объявления — это НЕ объявление."""
-    if not text:
-        return False
-    lower = text.lower()
-    for pat in META_QUESTION_PATTERNS:
-        if re.search(pat, lower):
-            return True
-    return False
-
-
-def is_question_without_offer(text: str) -> bool:
-    """Вопрос с «?», без телефона и без маркеров объявления."""
-    if not text:
-        return False
-    t = text.strip()
-    if not (t.endswith('?') or t.endswith('?!') or t.endswith('?..')):
-        return False
-    if PHONE_PATTERN.search(t):
-        return False
-    lower = t.lower()
-    if any(w in lower for w in OFFER_WORDS):
-        return False
-    q_words = ["как", "сколько", "какая", "какой", "можно", "где", "подскажите", "почем"]
-    return any(w in lower for w in q_words)
+album_cache = {}
+ALBUM_CACHE_TTL = 90
+album_review_cache = {}
+single_review_cache = {}
 
 
 # === ФИЛЬТРЫ МУСОРА ===
@@ -173,6 +145,31 @@ def is_junk_media(message) -> bool:
     ]):
         return True
     return False
+
+
+def is_meta_question(text: str) -> bool:
+    if not text:
+        return False
+    lower = text.lower()
+    for pat in META_QUESTION_PATTERNS:
+        if re.search(pat, lower):
+            return True
+    return False
+
+
+def is_question_without_offer(text: str) -> bool:
+    if not text:
+        return False
+    t = text.strip()
+    if not (t.endswith('?') or t.endswith('?!') or t.endswith('?..')):
+        return False
+    if PHONE_PATTERN.search(t):
+        return False
+    lower = t.lower()
+    if any(w in lower for w in OFFER_WORDS):
+        return False
+    q_words = ["как", "сколько", "какая", "какой", "можно", "где", "подскажите", "почем"]
+    return any(w in lower for w in q_words)
 
 
 async def is_service_message(message) -> bool:
@@ -249,7 +246,7 @@ async def extract_phone(text: str) -> str:
 
 
 def normalize_text(text: str) -> str:
-    """✅ Убирает телефоны, @username, ссылки, знаки — оставляет чистый смысл."""
+    """Убирает телефоны, @username, ссылки, знаки — оставляет чистый смысл."""
     if not text:
         return ""
     t = text.lower()
@@ -259,6 +256,16 @@ def normalize_text(text: str) -> str:
     t = re.sub(r'[^a-zа-яё0-9\s]', ' ', t)
     t = re.sub(r'\s+', ' ', t).strip()
     return t
+
+
+# ✅ Форматирование рассуждений ИИ для карточки админа
+def _fmt_thinking(classification: dict, limit: int = 400) -> str:
+    thinking = (classification.get("thinking") or "").strip()
+    if not thinking:
+        return ""
+    if len(thinking) > limit:
+        thinking = thinking[:limit] + "…"
+    return f"💭 <b>Рассуждения ИИ:</b>\n<i>{html_lib.escape(thinking)}</i>\n"
 
 
 async def check_duplicate_today(user_id: int, username: str, phone: str, text: str, file_id: str = None, category: str = "") -> tuple:
@@ -303,7 +310,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             except Exception:
                 pass
 
-        # ✅ 4. УМНЫЕ ДУБЛИ: нормализация + ИИ-семантика (по постам этого пользователя)
+        # 4. УМНЫЕ ДУБЛИ: нормализация + ИИ-семантика
         if text and len(text.strip()) > 10:
             norm_new = normalize_text(text)
             try:
@@ -318,13 +325,11 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             except Exception:
                 old_texts = []
 
-            # 4a. Совпадение нормализованного текста (тот же текст без контактов)
             if norm_new:
                 for old in old_texts:
                     if normalize_text(old) == norm_new:
                         return (False, "Дубликат: тот же текст без контактов")
 
-            # 4b. ИИ-семантика (смысл, а не точный текст)
             if old_texts and norm_new:
                 is_dup, ai_reason = await is_duplicate_by_ai(text, old_texts)
                 if is_dup:
@@ -518,7 +523,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print("⚠️ [ИГНОР] Пустое сообщение")
         return
 
-        # ✅ ЗАЩИТА: вопросы о публикации/цене НЕ публикуются (работает и в группе, и в ЛС)
+    # ✅ ЗАЩИТА: вопросы о публикации/цене НЕ публикуются
     if text and not file_id and (is_meta_question(text) or is_question_without_offer(text)):
         print(f"❓ [ВОПРОС] Это вопрос, а не объявление: {text[:60]}")
         try:
@@ -541,7 +546,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             await context.bot.send_message(
                 chat_id=ADMIN_USER_ID,
-                text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\nТекст: {text[:150]}\n<i>Бот НЕ опубликовал это в канал.</i>",
+                text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\nТекст: {html_lib.escape(text[:150])}\n<i>Бот НЕ опубликовал это в канал.</i>",
                 parse_mode="HTML"
             )
         except Exception as e:
@@ -572,7 +577,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(chat_id=chat_id, reply_to_message_id=message.message_id, text=reply_text)
                 await context.bot.send_message(
                     chat_id=ADMIN_USER_ID,
-                    text=f"💬 <b>Вопрос о цене в группе</b>\nПользователь: @{username or user_id}\nТекст: {text[:100]}",
+                    text=f"💬 <b>Вопрос о цене в группе</b>\nПользователь: @{username or user_id}\nТекст: {html_lib.escape(text[:100])}",
                     parse_mode="HTML"
                 )
             except Exception as e:
@@ -680,7 +685,8 @@ async def handle_album(chat_id, messages, user_id, username, context):
     classification = await classify_album(combined_text, messages, chat_id, context.bot)
     category = classification['category']
     reason = classification['reason']
-    print(f"🤖 ИИ (альбом): {category} | {reason}")
+    confidence = int(classification.get('confidence', 100) or 100)
+    print(f"🤖 ИИ (альбом): {category} | {reason} | уверенность {confidence}%")
 
     phone = await extract_phone(combined_text)
     ok, dup_reason = await check_duplicate_today(
@@ -692,7 +698,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
         try:
             await context.bot.send_message(
                 chat_id=ADMIN_USER_ID,
-                text=f"🚫 <b>Альбом отклонен (дубль/лимит)</b>\nПользователь: @{username or user_id}\nПричина: <i>{dup_reason}</i>",
+                text=f"🚫 <b>Альбом отклонен (дубль/лимит)</b>\nПользователь: @{username or user_id}\nПричина: <i>{html_lib.escape(dup_reason)}</i>",
                 parse_mode="HTML"
             )
         except Exception:
@@ -701,7 +707,10 @@ async def handle_album(chat_id, messages, user_id, username, context):
 
     night_mode = not is_working_hours()
 
-    if category in ['SERVICE', 'SEARCH']:
+    # 🎯 Умная логика: автопубликация только при уверенности >= 85%
+    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE
+
+    if auto_publish:
         try:
             message_ids = [msg.message_id for msg in messages]
             forwarded_messages = await context.bot.forward_messages(
@@ -715,7 +724,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
             else:
                 fake_forwarded = FakeMessage(forwarded_messages.message_id, TARGET_CHANNEL_ID)
                 fwd_count = 1
-            print(f"✅ Переслан альбом из {fwd_count} фото в канал")
+            print(f"✅ Переслан альбом из {fwd_count} фото в канал (уверенность {confidence}%)")
 
             main_media_type = all_media[0][0] if all_media else 'text'
             main_file_id = all_media[0][1] if all_media else None
@@ -729,7 +738,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
             import traceback
             traceback.print_exc()
     else:
-        if category != 'COMMERCIAL':
+        if category not in ['SERVICE', 'SEARCH']:
             category = 'COMMERCIAL'
             reason = "Переведено в COMMERCIAL (требует проверки)"
         try:
@@ -761,12 +770,16 @@ async def handle_album(chat_id, messages, user_id, username, context):
                 ]
             ]
 
+            thinking_block = _fmt_thinking(classification)
+
             await context.bot.send_message(
                 chat_id=ADMIN_USER_ID,
                 text=(
                     f"⚠️ <b>Альбом требует проверки!</b> ({len(messages)} фото)\n"
                     f"Категория: <code>{category}</code>\n"
-                    f"Причина ИИ: <i>{reason}</i>\n"
+                    f"🎯 Уверенность: <b>{confidence}%</b> (порог автопубликации {AUTO_PUBLISH_CONFIDENCE}%)\n"
+                    f"Причина ИИ: <i>{html_lib.escape(reason)}</i>\n"
+                    f"{thinking_block}"
                     f"Пользователь: @{username or user_id}\n"
                     f"{'🌙 Ночное время' if night_mode else ''}"
                 ),
@@ -774,7 +787,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
                 reply_markup=InlineKeyboardMarkup(keyboard),
                 parse_mode="HTML"
             )
-            print(f"⚠️ Альбом ({len(messages)} фото) отправлен админу на проверку")
+            print(f"⚠️ Альбом ({len(messages)} фото) отправлен админу на проверку (уверенность {confidence}%)")
         except Exception as e:
             print(f"❌ Ошибка пересылки альбома админу: {e}")
             import traceback
@@ -793,7 +806,8 @@ async def process_single_message(message, user_id, username, text, media_type, f
     classification = await classify_message(text, message.chat_id, bot=context.bot, file_id=file_id)
     category = classification['category']
     reason = classification['reason']
-    print(f"🤖 ИИ: {category} | {reason}")
+    confidence = int(classification.get('confidence', 100) or 100)
+    print(f"🤖 ИИ: {category} | {reason} | уверенность {confidence}%")
 
     phone = await extract_phone(text)
     ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id, category)
@@ -802,7 +816,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
         try:
             await context.bot.send_message(
                 chat_id=ADMIN_USER_ID,
-                text=f"🚫 <b>Пост отклонен (дубль/лимит)</b>\nПользователь: @{username or user_id}\nПричина: <i>{dup_reason}</i>",
+                text=f"🚫 <b>Пост отклонен (дубль/лимит)</b>\nПользователь: @{username or user_id}\nПричина: <i>{html_lib.escape(dup_reason)}</i>",
                 parse_mode="HTML"
             )
         except Exception:
@@ -811,7 +825,10 @@ async def process_single_message(message, user_id, username, text, media_type, f
 
     night_mode = not is_working_hours()
 
-    if category in ['SERVICE', 'SEARCH']:
+    # 🎯 Умная логика: автопубликация только при уверенности >= 85%
+    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE
+
+    if auto_publish:
         try:
             forwarded = await context.bot.forward_message(
                 chat_id=TARGET_CHANNEL_ID,
@@ -822,11 +839,11 @@ async def process_single_message(message, user_id, username, text, media_type, f
                 message, forwarded, user_id, username, phone,
                 text, category, media_type, file_id
             )
-            print("✅ Переслано в канал")
+            print(f"✅ Переслано в канал (уверенность {confidence}%)")
         except Exception as e:
             print(f"❌ Ошибка пересылки: {e}")
     else:
-        if category != 'COMMERCIAL':
+        if category not in ['SERVICE', 'SEARCH']:
             category = 'COMMERCIAL'
             reason = "Переведено в COMMERCIAL (требует проверки)"
 
@@ -863,12 +880,16 @@ async def process_single_message(message, user_id, username, text, media_type, f
         except Exception as db_err:
             print(f"⚠️ Ошибка сохранения модерации в БД: {db_err}")
 
+        thinking_block = _fmt_thinking(classification)
+
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
             text=(
                 f"⚠️ <b>Требует проверки!</b>\n"
                 f"Категория: <code>{category}</code>\n"
-                f"Причина ИИ: <i>{reason}</i>\n"
+                f"🎯 Уверенность: <b>{confidence}%</b> (порог автопубликации {AUTO_PUBLISH_CONFIDENCE}%)\n"
+                f"Причина ИИ: <i>{html_lib.escape(reason)}</i>\n"
+                f"{thinking_block}"
                 f"Пользователь: @{username or user_id}\n"
                 f"{'🌙 Ночное время' if night_mode else ''}"
             ),
@@ -876,7 +897,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
-        print("⚠️ Отправлено админу на проверку")
+        print(f"⚠️ Отправлено админу на проверку (уверенность {confidence}%)")
 
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1232,6 +1253,7 @@ def main():
     print(f"📤 TARGET_CHANNEL_ID (канал): {TARGET_CHANNEL_ID}")
     print(f"💬 MESSAGE_CHANNEL_ID (личные сообщения каналу): {MESSAGE_CHANNEL_ID}")
     print(f"⏱ Задержка перед обработкой: {DELAY_SECONDS} сек")
+    print(f"🎯 Порог автопубликации: {AUTO_PUBLISH_CONFIDENCE}%")
 
     application.run_webhook(
         listen="0.0.0.0",
