@@ -67,7 +67,7 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
         print(f"Не удалось получить информацию о чате: {e}")
 
     # 3. История сообщений за последние 3 дня из нашей БД
-    # ИСПРАВЛЕНИЕ: используем правильный формат даты для Supabase (UTC)
+    # Используем правильный формат даты для Supabase (UTC)
     three_days_ago = (datetime.utcnow() - timedelta(days=3)).isoformat() + "Z"
     try:
         history = supabase.table("message_history") \
