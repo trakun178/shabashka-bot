@@ -14,7 +14,10 @@ from supabase import create_client
 from pytz import timezone as pytz_timezone
 
 from knowledge import learn_channel_knowledge, get_channel_knowledge
-from classifier import classify_message, classify_album, is_duplicate_by_ai
+from classifier import (
+    classify_message, classify_album, is_duplicate_by_ai,
+    compute_image_hash, hash_distance
+)
 from schedule import is_working_hours, notify_schedule_change, MOSCOW_TZ
 
 load_dotenv()
@@ -106,6 +109,7 @@ OFFER_WORDS = [
 WORK_LOCK_HOURS = 24
 DELAY_SECONDS = 60
 AUTO_PUBLISH_CONFIDENCE = 85  # 🎯 порог автопубликации
+HAMMING_MAX = 8  # ✅ ТЕПЕРЬ НА УРОВНЕ МОДУЛЯ (было внутри функции — ломало дубли)
 
 album_cache = {}
 ALBUM_CACHE_TTL = 90
@@ -258,7 +262,6 @@ def normalize_text(text: str) -> str:
     return t
 
 
-# ✅ Форматирование рассуждений ИИ для карточки админа
 def _fmt_thinking(classification: dict, limit: int = 400) -> str:
     thinking = (classification.get("thinking") or "").strip()
     if not thinking:
@@ -268,49 +271,59 @@ def _fmt_thinking(classification: dict, limit: int = 400) -> str:
     return f"💭 <b>Рассуждения ИИ:</b>\n<i>{html_lib.escape(thinking)}</i>\n"
 
 
-async def check_duplicate_today(user_id: int, username: str, phone: str, text: str, file_id: str = None, category: str = "") -> tuple:
+async def check_duplicate_today(user_id: int, username: str, phone: str, text: str,
+                                file_id: str = None, category: str = "", image_hash: str = "") -> tuple:
     now_msk = datetime.now(MSK)
     today_msk = now_msk.date()
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
 
     try:
-        # 1. Точный дубликат текста (SERVICE и SEARCH)
+        # 1. Точный дубль текста — SERVICE и SEARCH, без требования контактов
         if category in ['SERVICE', 'SEARCH'] and text and len(text.strip()) > 10:
-            dup_text = supabase.table('published_posts').select('id')\
+            dup = supabase.table('published_posts').select('id')\
                 .eq('post_text', text)\
                 .gte('published_at', today_start.isoformat())\
                 .lte('published_at', now_msk.isoformat())\
                 .execute()
-            if dup_text.data:
+            if dup.data:
                 return (False, "Дубликат текста (уже было сегодня)")
 
         if category not in ['SERVICE', 'SEARCH']:
             return (True, "OK")
 
-        # 2. Дубликат по телефону
+        # 2. ✅ ДУБЛЬ ФОТО по перцептуальному хешу (ловит перезагруженное фото!)
+        if image_hash:
+            rows = supabase.table('published_posts').select('image_hash')\
+                .gte('published_at', today_start.isoformat())\
+                .not_.is_('image_hash', 'null')\
+                .execute()
+            for r in (rows.data or []):
+                if r.get('image_hash') and hash_distance(image_hash, r['image_hash']) <= HAMMING_MAX:
+                    return (False, "Дубликат фото (тот же образ)")
+
+        # 3. Дубль по телефону
         if phone:
-            dup_phone = supabase.table('published_posts').select('id')\
-                .eq('phone', phone)\
-                .eq('post_type', category)\
+            dup = supabase.table('published_posts').select('id')\
+                .eq('phone', phone).eq('post_type', category)\
                 .gte('published_at', today_start.isoformat())\
                 .lte('published_at', now_msk.isoformat())\
                 .execute()
-            if dup_phone.data:
+            if dup.data:
                 return (False, f"Дубликат по телефону ({category})")
 
-        # 3. Дубликат по медиафайлу
+        # 4. Дубль по file_id (если фото переслали, а не перезагрузили)
         if file_id:
             try:
-                dup_file = supabase.table('published_posts').select('id')\
+                dup = supabase.table('published_posts').select('id')\
                     .eq('file_id', file_id)\
                     .gte('published_at', today_start.isoformat())\
                     .execute()
-                if dup_file.data:
+                if dup.data:
                     return (False, "Дубликат по медиафайлу")
             except Exception:
                 pass
 
-        # 4. УМНЫЕ ДУБЛИ: нормализация + ИИ-семантика
+        # 5. Умные текстовые дубли (нормализация + ИИ)
         if text and len(text.strip()) > 10:
             norm_new = normalize_text(text)
             try:
@@ -324,27 +337,24 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
                 old_texts = [p['post_text'] for p in (user_posts.data or []) if p.get('post_text')]
             except Exception:
                 old_texts = []
-
             if norm_new:
                 for old in old_texts:
                     if normalize_text(old) == norm_new:
                         return (False, "Дубликат: тот же текст без контактов")
-
-            if old_texts and norm_new:
+            if old_texts:
                 is_dup, ai_reason = await is_duplicate_by_ai(text, old_texts)
                 if is_dup:
-                    return (False, f"ИИ: дубликат объявления ({ai_reason[:60]})")
+                    return (False, f"ИИ: дубликат ({ai_reason[:60]})")
 
-        # 5. Лимит: 1 SERVICE в день
-        if category == 'SERVICE':
+        # 6. ✅ ЛИМИТЫ ПО ПОЛЬЗОВАТЕЛЮ: 1 SERVICE и 1 SEARCH в день
+        if category in ['SERVICE', 'SEARCH']:
             posts = supabase.table('published_posts').select('id')\
-                .eq('user_id', user_id)\
-                .eq('post_type', 'SERVICE')\
+                .eq('user_id', user_id).eq('post_type', category)\
                 .gte('published_at', today_start.isoformat())\
                 .lte('published_at', now_msk.isoformat())\
                 .execute()
             if posts.data and len(posts.data) >= 1:
-                return (False, "Лимит: 1 услуга (SERVICE) в день")
+                return (False, f"Лимит: 1 {category} в день на пользователя")
     except Exception as e:
         print(f"❌ Ошибка проверки дублей: {e}")
         return (True, "OK")
@@ -421,8 +431,9 @@ class FakeMessage:
         self.chat_id = chat_id
 
 
-async def save_post_to_db(message, forwarded, user_id, username, phone, text, category, media_type, file_id):
-    """Явно пишем published_at — иначе дубли не находятся!"""
+async def save_post_to_db(message, forwarded, user_id, username, phone, text,
+                          category, media_type, file_id, image_hash: str = ""):
+    """✅ Явно пишем published_at и image_hash — иначе дубли не находятся!"""
     _msg = message or forwarded
     post_data = {
         'message_id': _msg.message_id if _msg else 0,
@@ -435,16 +446,12 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text, ca
         'published_at': datetime.now(MSK).isoformat(),
     }
 
-    try:
-        supabase.table('published_posts').select('media_type').limit(1).execute()
-        post_data['media_type'] = media_type
-    except Exception:
-        pass
-
-    if file_id:
+    for col, val in [('media_type', media_type), ('file_id', file_id), ('image_hash', image_hash)]:
+        if not val:
+            continue
         try:
-            supabase.table('published_posts').select('file_id').limit(1).execute()
-            post_data['file_id'] = file_id
+            supabase.table('published_posts').select(col).limit(1).execute()
+            post_data[col] = val
         except Exception:
             pass
 
@@ -454,8 +461,8 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text, ca
     except Exception as e:
         print(f"❌ Ошибка сохранения в БД: {e}")
         try:
-            post_data.pop('media_type', None)
-            post_data.pop('file_id', None)
+            for col in ['media_type', 'file_id', 'image_hash']:
+                post_data.pop(col, None)
             supabase.table('published_posts').insert(post_data).execute()
             print("✅ Сохранено в БД (упрощённо)")
         except Exception as e2:
@@ -688,10 +695,17 @@ async def handle_album(chat_id, messages, user_id, username, context):
     confidence = int(classification.get('confidence', 100) or 100)
     print(f"🤖 ИИ (альбом): {category} | {reason} | уверенность {confidence}%")
 
+    # ✅ ХЕШ ПЕРВОГО ФОТО для поиска дублей
+    image_hash = ""
+    if all_media and all_media[0][0] == 'photo':
+        image_hash = await compute_image_hash(all_media[0][1], context.bot) or ""
+        if image_hash:
+            print(f"🔖 Хеш альбома: {image_hash[:16]}...")
+
     phone = await extract_phone(combined_text)
     ok, dup_reason = await check_duplicate_today(
         user_id, username, phone, combined_text,
-        all_media[0][1] if all_media else None, category
+        all_media[0][1] if all_media else None, category, image_hash
     )
     if not ok:
         print(f"❌ {dup_reason}")
@@ -706,8 +720,6 @@ async def handle_album(chat_id, messages, user_id, username, context):
         return
 
     night_mode = not is_working_hours()
-
-    # 🎯 Умная логика: автопубликация только при уверенности >= 85%
     auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE
 
     if auto_publish:
@@ -731,7 +743,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
 
             await save_post_to_db(
                 first_msg, fake_forwarded, user_id, username, phone,
-                combined_text, category, main_media_type, main_file_id
+                combined_text, category, main_media_type, main_file_id, image_hash
             )
         except Exception as e:
             print(f"❌ Ошибка пересылки альбома: {e}")
@@ -758,6 +770,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
                 'user_id': user_id, 'username': username,
                 'category': category, 'text': combined_text,
                 'phone': phone, 'media': all_media,
+                'image_hash': image_hash,
             }
 
             keyboard = [
@@ -809,8 +822,15 @@ async def process_single_message(message, user_id, username, text, media_type, f
     confidence = int(classification.get('confidence', 100) or 100)
     print(f"🤖 ИИ: {category} | {reason} | уверенность {confidence}%")
 
+    # ✅ ХЕШ ФОТО для поиска дублей (теперь реально вычисляется!)
+    image_hash = ""
+    if media_type in ('photo', 'video') and file_id:
+        image_hash = await compute_image_hash(file_id, context.bot) or ""
+        if image_hash:
+            print(f"🔖 Хеш фото: {image_hash[:16]}...")
+
     phone = await extract_phone(text)
-    ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id, category)
+    ok, dup_reason = await check_duplicate_today(user_id, username, phone, text, file_id, category, image_hash)
     if not ok:
         print(f"❌ {dup_reason}")
         try:
@@ -824,8 +844,6 @@ async def process_single_message(message, user_id, username, text, media_type, f
         return
 
     night_mode = not is_working_hours()
-
-    # 🎯 Умная логика: автопубликация только при уверенности >= 85%
     auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE
 
     if auto_publish:
@@ -837,7 +855,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
             )
             await save_post_to_db(
                 message, forwarded, user_id, username, phone,
-                text, category, media_type, file_id
+                text, category, media_type, file_id, image_hash
             )
             print(f"✅ Переслано в канал (уверенность {confidence}%)")
         except Exception as e:
@@ -869,13 +887,13 @@ async def process_single_message(message, user_id, username, text, media_type, f
             'chat_id': message.chat_id, 'msg_id': message.message_id,
             'user_id': user_id, 'username': username, 'phone': phone,
             'text': text, 'media_type': media_type, 'file_id': file_id,
-            'category': category,
+            'category': category, 'image_hash': image_hash,
         }
 
         try:
             await save_post_to_db(
                 message, None, user_id, username, phone,
-                text, 'PENDING', media_type, file_id
+                text, 'PENDING', media_type, file_id, image_hash
             )
         except Exception as db_err:
             print(f"⚠️ Ошибка сохранения модерации в БД: {db_err}")
@@ -902,6 +920,8 @@ async def process_single_message(message, user_id, username, text, media_type, f
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query is None:
+        return
     await query.answer()
 
     data = query.data
@@ -927,7 +947,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await save_post_to_db(
                 None, fake_forwarded, album_data['user_id'], album_data['username'],
                 album_data['phone'], album_data['text'], album_data['category'],
-                main_mt, main_fid
+                main_mt, main_fid, album_data.get('image_hash', '')
             )
             await query.edit_message_text(
                 f"✅ <b>Альбом одобрен и опубликован!</b> ({len(album_data['originals'])} фото)",
@@ -1114,7 +1134,9 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
 # === КОМАНДЫ ===
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_USER_ID:
+    if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not update.message:
         return
     await update.message.reply_text(
         "🤖 <b>Бот-админ Шабашка DNR активен.</b>\n\n"
@@ -1128,7 +1150,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_USER_ID:
+    if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not update.message:
         return
     msg = await update.message.reply_text("🤖 Начинаю изучение канала и правил (это займёт ~20 секунд)...")
     knowledge = await learn_channel_knowledge(context.bot, SOURCE_CHAT_ID)
@@ -1139,7 +1163,9 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_USER_ID:
+    if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not update.message:
         return
     try:
         now_msk = datetime.now(MSK)
@@ -1171,7 +1197,9 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_USER_ID:
+    if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not update.message:
         return
     try:
         now_msk = datetime.now(MSK)
@@ -1238,15 +1266,16 @@ def main():
 
     application.add_handler(TypeHandler(Update, handle_channel_post))
 
-    application.job_queue.run_daily(
-        lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
-        time=dt_time(hour=4, minute=7)
-    )
-    application.job_queue.run_daily(
-        lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
-        time=dt_time(hour=20, minute=46)
-    )
-    application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
+    if application.job_queue:
+        application.job_queue.run_daily(
+            lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
+            time=dt_time(hour=4, minute=7)
+        )
+        application.job_queue.run_daily(
+            lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
+            time=dt_time(hour=20, minute=46)
+        )
+        application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
 
     print("✅ Бот готов к работе. Запускаю webhook...")
     print(f"📥 SOURCE_CHAT_ID (группа): {SOURCE_CHAT_ID}")

@@ -15,13 +15,11 @@ GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
 ZHIPU_API_KEY = os.getenv('ZHIPU_API_KEY', '')
 QWEN_API_KEY = os.getenv('QWEN_API_KEY', '')
 
-# ✅ Исправлено для Pillow 10+ (LANCZOS переехал в Image.Resampling)
 try:
     _RESAMPLE = Image.Resampling.LANCZOS
 except AttributeError:
-    _RESAMPLE = Image.LANCZOS  # Pillow < 9.1
+    _RESAMPLE = Image.LANCZOS
 
-# ✅ Модели Groq с автоперебором (llama-3.3-70b-versatile отключена)
 GROQ_MODELS = [
     "meta-llama/llama-4-scout-17b-16e-instruct",
     "openai/gpt-oss-120b",
@@ -30,7 +28,6 @@ GROQ_MODELS = [
     "llama-3.3-70b-versatile",
 ]
 
-# ✅ Ссылки: всё КРОМЕ @username = COMMERCIAL
 URL_PATTERN = re.compile(
     r'(https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|tg://\S+)',
     re.IGNORECASE
@@ -40,11 +37,16 @@ DOMAIN_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# ✅ МАГАЗИНЫ/ПРОДАЖА ТОВАРОВ + офф-топ
 COMMERCIAL_PHRASES = [
     "обналич", "обнал", "помогу заработать", "помогу с заработ",
     "дам денег", "дам в долг", "вывод денег",
     "легкие деньги", "лёгкие деньги", "без вложений",
-    "пассивный доход", "удаленный заработок", "заработок в интернете"
+    "пассивный доход", "удаленный заработок", "заработок в интернете",
+    "большой выбор", "широкий ассортимент", "в наличии",
+    "оптом и в розницу", "розница и опт", "наш магазин", "магазин дверей",
+    "магазин окон", "каталог", "прайс на товары", "доставка товара",
+    "товары для дома", "выкуп авто", "автовыкуп"
 ]
 
 COMMERCIAL_WORDS_PATTERN = re.compile(
@@ -52,7 +54,10 @@ COMMERCIAL_WORDS_PATTERN = re.compile(
     r'сдам|сдаю|сдаётся|сниму|аренда|арендую|'
     r'такси|юрист|юридич|программист|программирование|'
     r'кредит|займ|займы|инвести|крипт|научу|'
-    r'реклама|рекламный|заработок|заработа)\b',
+    r'реклама|рекламный|заработок|заработа|'
+    r'магазин|ассортимент|розниц|оптом|витрин|'
+    r'автосервис|автомастер|шиномонтаж|автопокраска|'
+    r'салон|студия|тату|татуиров)\b',
     re.IGNORECASE
 )
 
@@ -73,6 +78,7 @@ PHONE_PATTERN = re.compile(r'(\+\d[\d\s\-\(\)]{6,17}\d|\b8[\d\s\-\(\)]{9,15}\d)'
 _file_cache = {}
 MAX_CACHE_SIZE = 1000
 MAX_IMAGE_SIZE = 512
+HAMMING_MAX = 8  # порог похожести фото (из 64 бит)
 
 
 async def _notify_admin(bot, text: str):
@@ -84,8 +90,7 @@ async def _notify_admin(bot, text: str):
         pass
 
 
-async def _groq_raw(messages: list, temperature: float = 0.2) -> str | None:
-    """Вызов Groq с автоперебором моделей при 404."""
+async def _groq_raw(messages: list, temperature: float = 0.1) -> str | None:
     for model in GROQ_MODELS:
         try:
             print(f"🔍 Groq попытка (модель: {model})...")
@@ -150,38 +155,72 @@ def _compress_image(img_bytes: bytes) -> bytes:
         return img_bytes
 
 
+# ============================================================
+# ✅ ПЕРЦЕПТУАЛЬНЫЙ ХЕШ ФОТО (отпечаток для поиска дублей)
+# ============================================================
+
+def perceptual_hash(img_bytes: bytes) -> str | None:
+    """dHash 64 бита: устойчив к размеру/сжатию, ловит те же картинки."""
+    try:
+        img = Image.open(io.BytesIO(img_bytes)).convert('L')
+        img = img.resize((9, 8), _RESAMPLE)
+        px = list(img.getdata())
+        bits = []
+        for r in range(8):
+            for c in range(8):
+                bits.append('1' if px[r * 9 + c] > px[r * 9 + c + 1] else '0')
+        return ''.join(bits)
+    except Exception as e:
+        print(f"⚠️ Ошибка хеша фото: {e}")
+        return None
+
+
+def hash_distance(h1: str, h2: str) -> int:
+    if not h1 or not h2 or len(h1) != len(h2):
+        return 999
+    return sum(a != b for a, b in zip(h1, h2))
+
+
+async def compute_image_hash(file_id: str, bot) -> str | None:
+    data = await _download_file(file_id, bot)
+    if not data:
+        return None
+    return perceptual_hash(data)
+
+
 def _build_vision_prompt(knowledge: str, message_text: str) -> str:
     return f"""Ты — ИИ-модератор чата "Шабашка DNR" (Донецк, Макеевка). Классифицируй сообщение.
 
 База знаний о канале:
 {knowledge}
 
+ТЕМАТИКА КАНАЛА: стройка, ремонт, отделка, перевозки грузов, уборка, разнорабочие, сварка, распил, вывоз мусора, мелкий бытовой ремонт, ногти/парикмахер на дому.
+
 КАТЕГОРИИ:
-- SERVICE: человек ПРЕДОСТАВЛЯЕТ физические/бытовые услуги из тематики чата (ремонт, строительство, перевозки, уборка, ногти, распил, вывоз и т.д.).
-- SEARCH: человек ИЩЕТ мастера или работника.
+- SERVICE: человек ПРЕДОСТАВЛЯЕТ услуги ИЗ ТЕМАТИКИ канала.
+- SEARCH: человек ИЩЕТ мастера/работника из тематики.
 - COMMERCIAL: всё остальное.
 
 КРИТИЧЕСКИ ВАЖНО (= COMMERCIAL):
-- Такси, юрист, программист, сайты, реклама.
-- Финансы: обналичка, "помогу заработать", "дам денег", кредиты, займы, крипта, "научу зарабатывать".
-- Продажа/покупка ТОВАРОВ, аренда жилья.
-- Ссылки (http, www, t.me), реклама других каналов, мемы, болтовня.
-- Вопросы о публикации/цене ("как опубликовать", "сколько стоит размещение") = COMMERCIAL.
+- МАГАЗИНЫ И ПРОДАЖА ТОВАРОВ: двери, окна, мебель, материалы, сантехника как товар. Признаки: "большой выбор", "ассортимент", "в наличии", "модели", "каталог", "консультация и подбор товара", "звоните и узнавайте подробности" = COMMERCIAL, даже с телефоном.
+- Офф-топ услуги: автоуслуги, автосервис, шиномонтаж, выкуп авто, такси, юрист, программист, салоны красоты/студии/тату.
+- Финансы: обналичка, "помогу заработать", "дам денег", кредиты, крипта.
+- Ссылки, реклама других каналов, мемы, болтовня.
+- Вопросы о публикации/цене объявления = COMMERCIAL.
 
 КРИТИЧЕСКИ ВАЖНО (= SERVICE):
-- Предложение своих услуг/работ, даже с ценами, телефонами, Viber/WhatsApp/Telegram, @контактом.
-- На фото видны выполненные работы, инструменты, прайс на УСЛУГИ = SERVICE.
+- Свои услуги/работы из ТЕМАТИКИ, даже с ценами, телефонами, Viber/WhatsApp, @контактом.
+- На фото выполненные работы, инструменты, прайс на УСЛУГИ = SERVICE.
 
 ИНСТРУКЦИЯ ПО РАССУЖДЕНИЮ:
 1. Проанализируй текст и фото
-2. Определи ключевые признаки (услуга/товар/поиск/реклама)
-3. Оцени уверенность от 0 до 100
-4. Если уверен на <50%, поставь COMMERCIAL
+2. Это товар/магазин или услуга из тематики?
+3. Оцени уверенность 0-100; если <50 → COMMERCIAL
 
 Сообщение: "{message_text or '(фото без текста)'}"
 
-Ответь СТРОГО в JSON-формате:
-{{"category": "SERVICE|SEARCH|COMMERCIAL", "reason": "краткое объяснение", "thinking": "1. ... 2. ... 3. ...", "confidence": 85}}"""
+Ответь СТРОГО в JSON:
+{{"category": "SERVICE|SEARCH|COMMERCIAL", "reason": "кратко", "thinking": "1. ... 2. ...", "confidence": 85}}"""
 
 
 def _parse_json_response(text: str) -> dict | None:
@@ -189,11 +228,8 @@ def _parse_json_response(text: str) -> dict | None:
         return None
     text = text.strip()
     if text.startswith("```"):
-        first_newline = text.find("\n")
-        if first_newline != -1:
-            text = text[first_newline + 1:]
-        else:
-            text = text[3:]
+        nl = text.find("\n")
+        text = text[nl + 1:] if nl != -1 else text[3:]
     if text.endswith("```"):
         text = text[:-3]
     text = text.strip()
@@ -223,8 +259,8 @@ def _check_links(text: str) -> dict | None:
     if m:
         return {
             "category": "COMMERCIAL",
-            "reason": f"Обнаружена ссылка: {m.group(0)} (@username разрешены)",
-            "thinking": "1. В тексте найдена ссылка\n2. Ссылки = спам/реклама\n3. Решение: COMMERCIAL",
+            "reason": f"Обнаружена ссылка: {m.group(0)}",
+            "thinking": "1. Найдена ссылка\n2. Ссылки = спам\n3. COMMERCIAL",
             "confidence": 100
         }
     return None
@@ -239,7 +275,7 @@ def _check_commercial(text: str) -> dict | None:
             return {
                 "category": "COMMERCIAL",
                 "reason": f"Коммерческая фраза: {ph}",
-                "thinking": f"1. Найдена фраза «{ph}»\n2. Финансовые схемы/спам = COMMERCIAL",
+                "thinking": f"1. Фраза «{ph}» = магазин/спам\n2. COMMERCIAL",
                 "confidence": 100
             }
     m = COMMERCIAL_WORDS_PATTERN.search(text)
@@ -247,7 +283,7 @@ def _check_commercial(text: str) -> dict | None:
         return {
             "category": "COMMERCIAL",
             "reason": f"Коммерческое слово: {m.group(0)}",
-            "thinking": f"1. Найдено слово «{m.group(0)}»\n2. Продажа товаров/нетематика = COMMERCIAL",
+            "thinking": f"1. Слово «{m.group(0)}» = товар/офф-топ\n2. COMMERCIAL",
             "confidence": 100
         }
     return None
@@ -266,7 +302,7 @@ def _quick_service_check(text: str) -> dict | None:
             return {
                 "category": "SERVICE",
                 "reason": f"Быстрая проверка: услуги с контактом (слово: {kw})",
-                "thinking": f"1. Найдено слово «{kw}» (услуга)\n2. Найден телефон\n3. Решение: SERVICE",
+                "thinking": f"1. Слово «{kw}»\n2. Есть телефон\n3. SERVICE",
                 "confidence": 100
             }
     return None
@@ -275,23 +311,15 @@ def _quick_service_check(text: str) -> dict | None:
 async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
     if not QWEN_API_KEY:
         return None
-
     knowledge = await get_channel_knowledge(chat_id)
     prompt = _build_vision_prompt(knowledge, message_text)
 
     content: list = [{"type": "text", "text": prompt}]
     for img_bytes in images:
         b64 = base64.b64encode(img_bytes).decode('utf-8')
-        content.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
-        })
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
-    headers = {
-        "Authorization": f"Bearer {QWEN_API_KEY}",
-        "Content-Type": "application/json"
-    }
-
+    headers = {"Authorization": f"Bearer {QWEN_API_KEY}", "Content-Type": "application/json"}
     models_to_try = ["qwen-vl-plus", "qwen-vl-max"]
     urls_to_try = [
         "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
@@ -303,101 +331,76 @@ async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot
             payload = {
                 "model": model_name,
                 "messages": [{"role": "user", "content": content}],
-                "temperature": 0.2,
+                "temperature": 0.1,
                 "max_tokens": 300
             }
             try:
-                print(f"🔍 Qwen Vision попытка (модель: {model_name})...")
+                print(f"🔍 Qwen Vision ({model_name})...")
                 async with httpx.AsyncClient(timeout=30) as client:
                     resp = await client.post(url, json=payload, headers=headers)
                     if resp.status_code == 401:
-                        print("⚠️ Ошибка авторизации (401). Пробую другой URL.")
                         break
                     if resp.status_code == 429:
-                        print("⚠️ Qwen 429, пробую следующую модель...")
                         continue
                     if resp.status_code != 200:
-                        print(f"⚠️ {model_name} HTTP {resp.status_code}: {resp.text[:150]}")
                         continue
                     data = resp.json()
                     text = data["choices"][0]["message"]["content"]
-                    print(f"📩 Qwen ответил ({model_name}): {text[:100]}")
                     result = _parse_json_response(text)
                     if result:
                         return result
-                    print("⚠️ Qwen вернул невалидный JSON, пробую дальше")
                     continue
             except Exception as e:
-                print(f"❌ Qwen Vision ошибка ({model_name}): {e}")
+                print(f"❌ Qwen ошибка ({model_name}): {e}")
                 continue
-
-    print("❌ Qwen не справился. Фолбэк к Zhipu.")
     return None
 
 
 async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
     if not ZHIPU_API_KEY:
         return None
-
     knowledge = await get_channel_knowledge(chat_id)
     prompt = _build_vision_prompt(knowledge, message_text)
 
     content: list = [{"type": "text", "text": prompt}]
     for img_bytes in images:
         b64 = base64.b64encode(img_bytes).decode('utf-8')
-        content.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
-        })
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
     url = "https://api.z.ai/api/paas/v4/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {ZHIPU_API_KEY}",
-        "Content-Type": "application/json"
-    }
-
-    vision_models = [
-        "glm-4v-flash", "glm-4.5-air", "glm-5", "glm-4.7",
-        "glm-5.2", "glm-5.1", "glm-4.7-flash", "glm-5-turbo"
-    ]
+    headers = {"Authorization": f"Bearer {ZHIPU_API_KEY}", "Content-Type": "application/json"}
+    vision_models = ["glm-4v-flash", "glm-4.5-air", "glm-4.7-flash", "glm-4v-plus", "glm-4v"]
 
     for model_name in vision_models:
         payload = {
             "model": model_name,
             "messages": [{"role": "user", "content": content}],
-            "temperature": 0.2,
+            "temperature": 0.1,
             "max_tokens": 300
         }
         try:
-            print(f"🔍 Zhipu AI попытка (модель: {model_name})...")
+            print(f"🔍 Zhipu ({model_name})...")
             async with httpx.AsyncClient(timeout=30) as client:
                 resp = await client.post(url, json=payload, headers=headers)
                 if resp.status_code == 429:
-                    print("⚠️ Zhipu AI: Слишком много запросов (429)")
                     return None
                 if resp.status_code != 200:
-                    print(f"⚠️ {model_name} HTTP {resp.status_code}. Пробую следующую...")
                     continue
                 data = resp.json()
                 text = data["choices"][0]["message"]["content"]
-                print(f"📩 Zhipu ответил ({model_name}): {text[:100]}")
                 result = _parse_json_response(text)
                 if result:
                     return result
-                print("⚠️ Zhipu вернул невалидный JSON, пробую дальше")
                 continue
         except Exception as e:
-            print(f"❌ Zhipu AI ошибка ({model_name}): {e}")
+            print(f"❌ Zhipu ошибка ({model_name}): {e}")
             continue
-
-    print("❌ Zhipu не справился. Фолбэк к Gemini.")
     return None
 
 
 async def _classify_with_gemini(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
     if not GEMINI_API_KEY:
         return None
-
     knowledge = await get_channel_knowledge(chat_id)
     prompt = _build_vision_prompt(knowledge, message_text)
 
@@ -410,43 +413,27 @@ async def _classify_with_gemini(message_text: str, images: list, chat_id: int, b
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key={GEMINI_API_KEY}"
     payload = {
         "contents": [{"parts": parts}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 300,
-            "responseMimeType": "application/json"
-        }
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300, "responseMimeType": "application/json"}
     }
 
     for attempt, delay in enumerate([0, 5, 10], 1):
         try:
-            print(f"🔍 Gemini Vision попытка {attempt}...")
+            print(f"🔍 Gemini попытка {attempt}...")
             async with httpx.AsyncClient(timeout=30) as client:
                 resp = await client.post(url, json=payload)
                 if resp.status_code == 429:
-                    print(f"⚠️ Gemini 429, ждём {delay}с...")
                     await asyncio.sleep(delay)
                     continue
                 resp.raise_for_status()
                 data = resp.json()
                 text = data["candidates"][0]["content"]["parts"][0]["text"]
-                print(f"📩 Gemini ответил: {text[:100]}")
                 result = _parse_json_response(text)
                 if result:
                     return result
-                print("⚠️ Gemini вернул невалидный JSON")
                 return None
-        except httpx.HTTPStatusError as e:
-            print(f"❌ Gemini HTTP {e.response.status_code}: {e.response.text[:200]}")
-            if e.response.status_code == 429:
-                await asyncio.sleep(delay)
-                continue
-            await _notify_admin(bot, f"⚠️ <b>Gemini Vision HTTP {e.response.status_code}</b>")
-            return None
         except Exception as e:
-            print(f"❌ Gemini Vision ошибка: {e}")
+            print(f"❌ Gemini ошибка: {e}")
             return None
-
-    print("❌ Gemini исчерпал 3 попытки")
     return None
 
 
@@ -458,31 +445,28 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 База знаний о канале:
 {knowledge}
 
+ТЕМАТИКА КАНАЛА: стройка, ремонт, отделка, перевозки грузов, уборка, разнорабочие, сварка, распил, вывоз мусора.
+
 КАТЕГОРИИ:
-- SERVICE: предлагает физические/бытовые услуги из тематики чата (ремонт, строительство, перевозки, уборка и т.д.).
-- SEARCH: ищет мастера или работника.
+- SERVICE: предлагает услуги ИЗ ТЕМАТИКИ канала.
+- SEARCH: ищет мастера/работника из тематики.
 - COMMERCIAL: всё остальное.
 
 КРИТИЧЕСКИ ВАЖНО (= COMMERCIAL):
-- Такси, юрист, программист, сайты, реклама.
-- Обналичка, "помогу заработать", "дам денег", кредиты, займы, крипта, "научу зарабатывать".
-- Продажа/покупка ТОВАРОВ, аренда жилья.
-- Ссылки, реклама других каналов, мемы, болтовня.
-- Вопросы о публикации/цене ("как опубликовать", "сколько стоит размещение") = COMMERCIAL.
+- МАГАЗИНЫ/ТОВАРЫ: двери, окна, мебель, материалы; "большой выбор", "ассортимент", "в наличии", "консультация и подбор", "звоните и узнавайте подробности".
+- Офф-топ: автоуслуги, автосервис, шиномонтаж, выкуп авто, такси, юрист, программист, салоны/студии/тату.
+- Финансы: обналичка, "помогу заработать", "дам денег", кредиты, крипта.
+- Ссылки, реклама, мемы, болтовня, вопросы о публикации/цене.
 
 КРИТИЧЕСКИ ВАЖНО (= SERVICE):
-- Свои услуги, даже с ценами, телефонами, Viber/WhatsApp/Telegram, @контактом.
+- Свои услуги из тематики, даже с ценами, телефонами, Viber/WhatsApp, @контактом.
 
-ИНСТРУКЦИЯ ПО РАССУЖДЕНИЮ:
-1. Проанализируй текст
-2. Определи ключевые признаки (услуга/товар/поиск/реклама)
-3. Оцени уверенность от 0 до 100
-4. Если уверен на <50%, поставь COMMERCIAL
+ИНСТРУКЦИЯ: 1) товар/магазин или услуга из тематики? 2) уверенность 0-100; <50 → COMMERCIAL.
 
 Сообщение: "{message_text}"
 
-Ответь СТРОГО в JSON-формате:
-{{"category": "SERVICE|SEARCH|COMMERCIAL", "reason": "краткое объяснение", "thinking": "1. ... 2. ... 3. ...", "confidence": 85}}"""
+Ответь СТРОГО в JSON:
+{{"category": "SERVICE|SEARCH|COMMERCIAL", "reason": "кратко", "thinking": "1. ... 2. ...", "confidence": 85}}"""
 
     try:
         raw_text = await _groq_raw([
@@ -493,9 +477,8 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
             return {"category": "COMMERCIAL", "reason": "Все модели Groq недоступны", "thinking": "", "confidence": 0}
         result = _parse_json_response(raw_text)
         if result:
-            print(f"📩 Groq Text: {result['category']} | {result['reason'][:60]} | confidence={result['confidence']}%")
+            print(f"📩 Groq Text: {result['category']} | {result['reason'][:60]} | conf={result['confidence']}%")
             return result
-        print(f"⚠️ Groq вернул невалидный JSON: {raw_text[:100]}")
         return {"category": "COMMERCIAL", "reason": "Невалидный ответ ИИ", "thinking": "", "confidence": 0}
     except Exception as e:
         print(f"❌ Groq Text ошибка: {e}")
@@ -503,29 +486,21 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 
 
 async def is_duplicate_by_ai(new_text: str, old_texts: list) -> tuple:
-    """Семантическая проверка дубликатов."""
     if not new_text or not old_texts:
         return (False, "")
-
     old_list = "\n".join(f"{i+1}. {t}" for i, t in enumerate(old_texts[:10]))
-    prompt = f"""Ты — модератор доски объявлений. Определи, является ли НОВОЕ объявление дубликатом любого из СТАРЫХ.
+    prompt = f"""Ты — модератор доски объявлений. Является ли НОВОЕ объявление дубликатом любого из СТАРЫХ?
+Правила: тот же смысл с изменённым телефоном/именем/правками = ДУБЛИКАТ; та же услуга повторно = ДУБЛИКАТ; другая услуга = НЕ дубликат.
 
-Правила:
-- Тот же смысл с добавленным/убранным телефоном, именем, мелкими правками = ДУБЛИКАТ.
-- Повторная публикация той же услуги/запроса = ДУБЛИКАТ.
-- Совершенно другая услуга или запрос = НЕ дубликат.
-
-СТАРЫЕ объявления:
+СТАРЫЕ:
 {old_list}
 
-НОВОЕ объявление: "{new_text}"
+НОВОЕ: "{new_text}"
 
-Ответь СТРОГО в JSON-формате:
-{{"is_dup": true, "reason": "кратко"}} или {{"is_dup": false, "reason": "кратко"}}"""
-
+Ответь СТРОГО в JSON: {{"is_dup": true, "reason": "кратко"}} или {{"is_dup": false, "reason": "кратко"}}"""
     try:
-        print("🧠 ИИ-проверка дубликата (Groq)...")
-        raw_text = await _groq_raw([{"role": "user", "content": prompt}], temperature=0.1)
+        print("🧠 ИИ-проверка дубликата...")
+        raw_text = await _groq_raw([{"role": "user", "content": prompt}], temperature=0.0)
         if not raw_text:
             return (False, "")
         data = json.loads(raw_text)
@@ -534,105 +509,67 @@ async def is_duplicate_by_ai(new_text: str, old_texts: list) -> tuple:
         print(f"🧠 ИИ-дубль: {is_dup} | {reason[:60]}")
         return (is_dup, reason)
     except Exception as e:
-        print(f"❌ Ошибка ИИ-проверки дубля: {e}")
+        print(f"❌ Ошибка ИИ-дубля: {e}")
         return (False, "")
 
 
 async def _classify_image(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
-    result = await _classify_with_qwen(message_text, images, chat_id, bot=bot)
-    if result:
-        print(f"🤖 Qwen Vision: {result['category']} | {result['reason']} | confidence={result['confidence']}%")
-        return result
-
-    result = await _classify_with_zhipu(message_text, images, chat_id, bot=bot)
-    if result:
-        print(f"🤖 Zhipu Vision: {result['category']} | {result['reason']} | confidence={result['confidence']}%")
-        return result
-
-    result = await _classify_with_gemini(message_text, images, chat_id, bot=bot)
-    if result:
-        print(f"🤖 Gemini Vision: {result['category']} | {result['reason']} | confidence={result['confidence']}%")
-        return result
-
-    await _notify_admin(bot, "⚠️ <b>Все Vision API упали!</b> Qwen, Zhipu, Gemini не ответили.")
+    for name, fn in [("Qwen", _classify_with_qwen), ("Zhipu", _classify_with_zhipu), ("Gemini", _classify_with_gemini)]:
+        result = await fn(message_text, images, chat_id, bot=bot)
+        if result:
+            print(f"🤖 {name} Vision: {result['category']} | conf={result['confidence']}%")
+            return result
+    await _notify_admin(bot, "⚠️ <b>Все Vision API упали!</b>")
     return None
 
 
 async def classify_message(message_text: str, chat_id: int, bot=None, file_id: str = None) -> dict:
-    # 1. Ссылки (кроме @username) = COMMERCIAL
     links = _check_links(message_text)
     if links:
-        print(f"🔗 {links['reason']}")
         return links
-
-    # 2. Коммерция/финансы/нетематика = COMMERCIAL
     commercial = _check_commercial(message_text)
     if commercial:
-        print(f"💰 {commercial['reason']}")
         return commercial
-
-    # 3. Свои услуги + телефон = SERVICE
     quick = _quick_service_check(message_text)
     if quick:
-        print(f"⚡ {quick['reason']}")
         return quick
 
-    # 4. Vision API если есть фото
     if file_id and bot:
-        print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем Vision API")
         img_bytes = await _download_file(file_id, bot)
         if img_bytes:
             compressed = _compress_image(img_bytes)
             result = await _classify_image(message_text, [compressed], chat_id, bot=bot)
             if result:
                 return result
-            print("⚠️ Vision API не ответил, используем текст")
         else:
-            print("❌ Не удалось скачать фото, используем текст")
-            await _notify_admin(bot, "⚠️ <b>Не удалось скачать фото</b> — классификация по тексту")
+            await _notify_admin(bot, "⚠️ <b>Не удалось скачать фото</b>")
 
-    # 5. Финальный fallback: Groq текст
     text = message_text or "(фото без текста)"
     return await _classify_with_groq_text(text, chat_id, bot=bot)
 
 
 async def classify_album(combined_text: str, messages: list, chat_id: int, bot) -> dict:
-    # 1. Ссылки (кроме @username) = COMMERCIAL
     links = _check_links(combined_text)
     if links:
-        print(f"🔗 (альбом) {links['reason']}")
         return links
-
-    # 2. Коммерция = COMMERCIAL
     commercial = _check_commercial(combined_text)
     if commercial:
-        print(f"💰 (альбом) {commercial['reason']}")
         return commercial
-
-    # 3. Свои услуги + телефон = SERVICE
     quick = _quick_service_check(combined_text)
     if quick:
-        print(f"⚡ (альбом) {quick['reason']}")
         return quick
 
-    # 4. Vision API — 1 фото из альбома
     if bot:
         for msg in messages:
             photo = getattr(msg, 'photo', None)
             if photo:
-                fid = photo[-1].file_id
-                print(f"📷 Альбом: пробуем Vision API для фото {fid[:20]}...")
-                img_bytes = await _download_file(fid, bot)
+                img_bytes = await _download_file(photo[-1].file_id, bot)
                 if img_bytes:
                     compressed = _compress_image(img_bytes)
                     result = await _classify_image(combined_text, [compressed], chat_id, bot=bot)
                     if result:
                         return result
-                    print("⚠️ Vision API не ответил на альбом, используем текст")
-                else:
-                    print("❌ Не удалось скачать фото из альбома")
                 break
 
-    # 5. Финальный fallback: текст
     text = combined_text or "(фото без текста)"
     return await _classify_with_groq_text(text, chat_id, bot=bot)
