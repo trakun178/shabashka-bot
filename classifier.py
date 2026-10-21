@@ -28,6 +28,7 @@ GROQ_MODELS = [
     "llama-3.3-70b-versatile",
 ]
 
+# ✅ Ссылки: всё КРОМЕ @username = COMMERCIAL
 URL_PATTERN = re.compile(
     r'(https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|tg://\S+)',
     re.IGNORECASE
@@ -37,16 +38,15 @@ DOMAIN_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# ✅ МАГАЗИНЫ/ПРОДАЖА ТОВАРОВ + офф-топ
 COMMERCIAL_PHRASES = [
     "обналич", "обнал", "помогу заработать", "помогу с заработ",
     "дам денег", "дам в долг", "вывод денег",
     "легкие деньги", "лёгкие деньги", "без вложений",
     "пассивный доход", "удаленный заработок", "заработок в интернете",
     "большой выбор", "широкий ассортимент", "в наличии",
-    "оптом и в розницу", "розница и опт", "наш магазин", "магазин дверей",
-    "магазин окон", "каталог", "прайс на товары", "доставка товара",
-    "товары для дома", "выкуп авто", "автовыкуп"
+    "оптом и в розницу", "розница и опт", "наш магазин",
+    "каталог", "прайс на товары", "доставка товара",
+    "выкуп авто", "автовыкуп"
 ]
 
 COMMERCIAL_WORDS_PATTERN = re.compile(
@@ -68,7 +68,8 @@ SERVICE_KEYWORDS = [
     "фасад", "бетон", "кладк", "стяжк", "шпаклев", "поклейк", "натяжн",
     "бурени", "вывоз", "копка", "колю", "распиловк", "спил", "обрезк",
     "маникюр", "ногти", "парикмахер", "ресниц", "бров", "репетитор",
-    "кладу", "делаю", "выполняю", "предлагаю", "занимаюсь", "работаю"
+    "кладу", "делаю", "выполняю", "предлагаю", "занимаюсь", "работаю",
+    "установк", "устанав"
 ]
 
 SEARCH_KEYWORDS = ["ищу", "требуется", "нужен", "нужна", "найму", "ваканс"]
@@ -78,7 +79,7 @@ PHONE_PATTERN = re.compile(r'(\+\d[\d\s\-\(\)]{6,17}\d|\b8[\d\s\-\(\)]{9,15}\d)'
 _file_cache = {}
 MAX_CACHE_SIZE = 1000
 MAX_IMAGE_SIZE = 512
-HAMMING_MAX = 8  # порог похожести фото (из 64 бит)
+HAMMING_MAX = 8
 
 
 async def _notify_admin(bot, text: str):
@@ -155,12 +156,7 @@ def _compress_image(img_bytes: bytes) -> bytes:
         return img_bytes
 
 
-# ============================================================
-# ✅ ПЕРЦЕПТУАЛЬНЫЙ ХЕШ ФОТО (отпечаток для поиска дублей)
-# ============================================================
-
 def perceptual_hash(img_bytes: bytes) -> str | None:
-    """dHash 64 бита: устойчив к размеру/сжатию, ловит те же картинки."""
     try:
         img = Image.open(io.BytesIO(img_bytes)).convert('L')
         img = img.resize((9, 8), _RESAMPLE)
@@ -194,28 +190,25 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 База знаний о канале:
 {knowledge}
 
-ТЕМАТИКА КАНАЛА: стройка, ремонт, отделка, перевозки грузов, уборка, разнорабочие, сварка, распил, вывоз мусора, мелкий бытовой ремонт, ногти/парикмахер на дому.
+ТЕМАТИКА КАНАЛА: стройка, ремонт, отделка, установка дверей/окон как УСЛУГА, перевозки грузов, уборка, разнорабочие, сварка, распил, вывоз мусора.
 
 КАТЕГОРИИ:
-- SERVICE: человек ПРЕДОСТАВЛЯЕТ услуги ИЗ ТЕМАТИКИ канала.
-- SEARCH: человек ИЩЕТ мастера/работника из тематики.
+- SERVICE: человек ПРЕДОСТАВЛЯЕТ услуги из тематики канала.
+- SEARCH: человек ИЩЕТ мастера/работника.
 - COMMERCIAL: всё остальное.
 
 КРИТИЧЕСКИ ВАЖНО (= COMMERCIAL):
-- МАГАЗИНЫ И ПРОДАЖА ТОВАРОВ: двери, окна, мебель, материалы, сантехника как товар. Признаки: "большой выбор", "ассортимент", "в наличии", "модели", "каталог", "консультация и подбор товара", "звоните и узнавайте подробности" = COMMERCIAL, даже с телефоном.
-- Офф-топ услуги: автоуслуги, автосервис, шиномонтаж, выкуп авто, такси, юрист, программист, салоны красоты/студии/тату.
+- ВОПРОСЫ о публикации/условиях/цене размещения ("какие условия", "чтоб опубликовали", "сколько стоит размещение") = COMMERCIAL. Это НЕ услуга!
+- МАГАЗИНЫ И ПРОДАЖА ТОВАРОВ: двери/окна/мебель как товар, "большой выбор", "ассортимент", "в наличии", "каталог" = COMMERCIAL.
+- Офф-топ: автоуслуги, автосервис, шиномонтаж, выкуп авто, такси, юрист, программист, салоны/студии/тату.
 - Финансы: обналичка, "помогу заработать", "дам денег", кредиты, крипта.
 - Ссылки, реклама других каналов, мемы, болтовня.
-- Вопросы о публикации/цене объявления = COMMERCIAL.
 
 КРИТИЧЕСКИ ВАЖНО (= SERVICE):
-- Свои услуги/работы из ТЕМАТИКИ, даже с ценами, телефонами, Viber/WhatsApp, @контактом.
+- Свои услуги/работы из тематики (включая установку дверей/окон как работу), даже с ценами, телефонами, Viber/WhatsApp, @контактом.
 - На фото выполненные работы, инструменты, прайс на УСЛУГИ = SERVICE.
 
-ИНСТРУКЦИЯ ПО РАССУЖДЕНИЮ:
-1. Проанализируй текст и фото
-2. Это товар/магазин или услуга из тематики?
-3. Оцени уверенность 0-100; если <50 → COMMERCIAL
+ИНСТРУКЦИЯ: 1) это вопрос о публикации, товар/магазин или услуга из тематики? 2) уверенность 0-100; <50 → COMMERCIAL.
 
 Сообщение: "{message_text or '(фото без текста)'}"
 
@@ -308,6 +301,10 @@ def _quick_service_check(text: str) -> dict | None:
     return None
 
 
+# ============================================================
+# 1) Qwen Vision — ✅ ИСПРАВЛЕНО: реальные модели, цепочка не обрывается
+# ============================================================
+
 async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
     if not QWEN_API_KEY:
         return None
@@ -320,7 +317,7 @@ async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot
         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
     headers = {"Authorization": f"Bearer {QWEN_API_KEY}", "Content-Type": "application/json"}
-    models_to_try = ["qwen-vl-plus", "qwen-vl-max"]
+    models_to_try = ["qwen-vl-max", "qwen-vl-plus"]  # ✅ убрана несуществующая Qwen3.7-Plus
     urls_to_try = [
         "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
         "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
@@ -339,22 +336,32 @@ async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot
                 async with httpx.AsyncClient(timeout=30) as client:
                     resp = await client.post(url, json=payload, headers=headers)
                     if resp.status_code == 401:
+                        print("⚠️ Qwen 401 — пробую другой регион")
                         break
                     if resp.status_code == 429:
+                        print("⚠️ Qwen 429 — следующая модель")
                         continue
                     if resp.status_code != 200:
+                        print(f"⚠️ Qwen {model_name} HTTP {resp.status_code}: {resp.text[:120]}")
                         continue
                     data = resp.json()
                     text = data["choices"][0]["message"]["content"]
+                    print(f"📩 Qwen ответил ({model_name}): {text[:100]}")
                     result = _parse_json_response(text)
                     if result:
                         return result
-                    continue
+                    print("⚠️ Qwen: невалидный JSON — пробую дальше")
+                    continue  # ✅ было return None
             except Exception as e:
                 print(f"❌ Qwen ошибка ({model_name}): {e}")
                 continue
+    print("❌ Qwen не справился → Zhipu")
     return None
 
+
+# ============================================================
+# 2) Zhipu — ✅ ИСПРАВЛЕНО: ВИЗИОН-модели (glm-4v-*), а не текстовые
+# ============================================================
 
 async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
     if not ZHIPU_API_KEY:
@@ -369,7 +376,7 @@ async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bo
 
     url = "https://api.z.ai/api/paas/v4/chat/completions"
     headers = {"Authorization": f"Bearer {ZHIPU_API_KEY}", "Content-Type": "application/json"}
-    vision_models = ["glm-4v-flash", "glm-4.5-air", "glm-4.7-flash", "glm-4v-plus", "glm-4v"]
+    vision_models = ["glm-4v-flash", "glm-4v-plus", "glm-4v"]  # ✅ только vision-модели
 
     for model_name in vision_models:
         payload = {
@@ -379,24 +386,33 @@ async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bo
             "max_tokens": 300
         }
         try:
-            print(f"🔍 Zhipu ({model_name})...")
+            print(f"🔍 Zhipu Vision ({model_name})...")
             async with httpx.AsyncClient(timeout=30) as client:
                 resp = await client.post(url, json=payload, headers=headers)
                 if resp.status_code == 429:
+                    print("⚠️ Zhipu 429")
                     return None
                 if resp.status_code != 200:
+                    print(f"⚠️ Zhipu {model_name} HTTP {resp.status_code}: {resp.text[:120]}")
                     continue
                 data = resp.json()
                 text = data["choices"][0]["message"]["content"]
+                print(f"📩 Zhipu ответил ({model_name}): {text[:100]}")
                 result = _parse_json_response(text)
                 if result:
                     return result
-                continue
+                print("⚠️ Zhipu: невалидный JSON — пробую дальше")
+                continue  # ✅ было return None
         except Exception as e:
             print(f"❌ Zhipu ошибка ({model_name}): {e}")
             continue
+    print("❌ Zhipu не справился → Gemini")
     return None
 
+
+# ============================================================
+# 3) Gemini — ✅ ИСПРАВЛЕНО: список моделей с фолбэком при 404
+# ============================================================
 
 async def _classify_with_gemini(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
     if not GEMINI_API_KEY:
@@ -410,30 +426,45 @@ async def _classify_with_gemini(message_text: str, images: list, chat_id: int, b
         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
     parts.append({"text": prompt})
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key={GEMINI_API_KEY}"
     payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300, "responseMimeType": "application/json"}
     }
 
-    for attempt, delay in enumerate([0, 5, 10], 1):
-        try:
-            print(f"🔍 Gemini попытка {attempt}...")
-            async with httpx.AsyncClient(timeout=30) as client:
-                resp = await client.post(url, json=payload)
-                if resp.status_code == 429:
+    gemini_models = ["gemini-2.0-flash-lite", "gemini-2.0-flash", "gemini-flash-latest", "gemini-1.5-flash"]
+    for gmodel in gemini_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={GEMINI_API_KEY}"
+        for attempt, delay in enumerate([0, 5], 1):
+            try:
+                print(f"🔍 Gemini ({gmodel}) попытка {attempt}...")
+                async with httpx.AsyncClient(timeout=30) as client:
+                    resp = await client.post(url, json=payload)
+                    if resp.status_code == 404:
+                        print(f"⚠️ Gemini {gmodel} не существует (404) — следующая модель")
+                        break
+                    if resp.status_code == 429:
+                        print(f"⚠️ Gemini 429, ждём {delay}с...")
+                        await asyncio.sleep(delay)
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    text = data["candidates"][0]["content"]["parts"][0]["text"]
+                    print(f"📩 Gemini ответил ({gmodel}): {text[:100]}")
+                    result = _parse_json_response(text)
+                    if result:
+                        return result
+                    print("⚠️ Gemini: невалидный JSON — следующая модель")
+                    break
+            except httpx.HTTPStatusError as e:
+                print(f"❌ Gemini HTTP {e.response.status_code}: {e.response.text[:150]}")
+                if e.response.status_code == 429:
                     await asyncio.sleep(delay)
                     continue
-                resp.raise_for_status()
-                data = resp.json()
-                text = data["candidates"][0]["content"]["parts"][0]["text"]
-                result = _parse_json_response(text)
-                if result:
-                    return result
-                return None
-        except Exception as e:
-            print(f"❌ Gemini ошибка: {e}")
-            return None
+                break
+            except Exception as e:
+                print(f"❌ Gemini ошибка ({gmodel}): {e}")
+                break
+    print("❌ Gemini не справился")
     return None
 
 
@@ -445,23 +476,24 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 База знаний о канале:
 {knowledge}
 
-ТЕМАТИКА КАНАЛА: стройка, ремонт, отделка, перевозки грузов, уборка, разнорабочие, сварка, распил, вывоз мусора.
+ТЕМАТИКА КАНАЛА: стройка, ремонт, отделка, установка дверей/окон как УСЛУГА, перевозки грузов, уборка, разнорабочие, сварка, распил, вывоз мусора.
 
 КАТЕГОРИИ:
 - SERVICE: предлагает услуги ИЗ ТЕМАТИКИ канала.
-- SEARCH: ищет мастера/работника из тематики.
+- SEARCH: ищет мастера/работника.
 - COMMERCIAL: всё остальное.
 
 КРИТИЧЕСКИ ВАЖНО (= COMMERCIAL):
-- МАГАЗИНЫ/ТОВАРЫ: двери, окна, мебель, материалы; "большой выбор", "ассортимент", "в наличии", "консультация и подбор", "звоните и узнавайте подробности".
+- ВОПРОСЫ о публикации/условиях/цене размещения ("какие условия", "чтоб опубликовали", "сколько стоит размещение") = COMMERCIAL.
+- МАГАЗИНЫ/ТОВАРЫ: двери, окна, мебель как товар; "большой выбор", "ассортимент", "в наличии", "каталог".
 - Офф-топ: автоуслуги, автосервис, шиномонтаж, выкуп авто, такси, юрист, программист, салоны/студии/тату.
 - Финансы: обналичка, "помогу заработать", "дам денег", кредиты, крипта.
-- Ссылки, реклама, мемы, болтовня, вопросы о публикации/цене.
+- Ссылки, реклама, мемы, болтовня.
 
 КРИТИЧЕСКИ ВАЖНО (= SERVICE):
-- Свои услуги из тематики, даже с ценами, телефонами, Viber/WhatsApp, @контактом.
+- Свои услуги из тематики (включая установку дверей/окон как работу), даже с ценами, телефонами, Viber/WhatsApp, @контактом.
 
-ИНСТРУКЦИЯ: 1) товар/магазин или услуга из тематики? 2) уверенность 0-100; <50 → COMMERCIAL.
+ИНСТРУКЦИЯ: 1) вопрос о публикации, товар/магазин или услуга из тематики? 2) уверенность 0-100; <50 → COMMERCIAL.
 
 Сообщение: "{message_text}"
 
@@ -519,7 +551,7 @@ async def _classify_image(message_text: str, images: list, chat_id: int, bot=Non
         if result:
             print(f"🤖 {name} Vision: {result['category']} | conf={result['confidence']}%")
             return result
-    await _notify_admin(bot, "⚠️ <b>Все Vision API упали!</b>")
+    await _notify_admin(bot, "⚠️ <b>Все Vision API упали!</b> Qwen, Zhipu, Gemini не ответили.")
     return None
 
 

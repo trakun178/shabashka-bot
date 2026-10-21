@@ -97,6 +97,14 @@ META_QUESTION_PATTERNS = [
     r"можно\s*(ли\s*)?(опубликовать|разместить)",
     r"хочу\s*(разместить|опубликовать)",
     r"подскажите.*?(опубликовать|разместить|стоимость|цена)",
+    # ✅ НОВОЕ: вопросы об условиях публикации в любых формулировках
+    r"(какие|каковы|каких)\s*.{0,30}услови",
+    r"услови.{0,60}(опублик|размест|публикац)",
+    r"(чтоб|чтобы)\s*.{0,40}(опублик|размест)",
+    r"(опублик|размест|публикац).{0,60}(услови|стоимость|цена|сколько)",
+    r"что\s*(нужно|надо)\s*.{0,40}(опублик|размест)",
+    r"как\s*попасть\s*в\s*(канал|чат)",
+    r"извините\s*за\s*беспокойство",
 ]
 
 OFFER_WORDS = [
@@ -695,6 +703,19 @@ async def handle_album(chat_id, messages, user_id, username, context):
     confidence = int(classification.get('confidence', 100) or 100)
     print(f"🤖 ИИ (альбом): {category} | {reason} | уверенность {confidence}%")
 
+    if combined_text and is_meta_question(combined_text):
+        print(f"❓ [ВОПРОС] Альбом-вопрос не публикуется: {combined_text[:60]}")
+        try:
+            await context.bot.forward_message(chat_id=ADMIN_USER_ID, from_chat_id=chat_id, message_id=first_msg.message_id)
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\n<i>Бот НЕ опубликовал это в канал.</i>",
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            print(f"❌ Ошибка: {e}")
+        return
+
     # ✅ ХЕШ ПЕРВОГО ФОТО для поиска дублей
     image_hash = ""
     if all_media and all_media[0][0] == 'photo':
@@ -814,6 +835,29 @@ async def process_single_message(message, user_id, username, text, media_type, f
     active_work = await is_user_in_work(user_id)
     if active_work:
         print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
+        return
+
+        # ✅ ВТОРАЯ ЗАЩИТА: вопрос о публикации никогда не публикуется автоматически
+    if text and is_meta_question(text):
+        print(f"❓ [ВОПРОС] Повторная защита сработала: {text[:60]}")
+        try:
+            await context.bot.forward_message(
+                chat_id=ADMIN_USER_ID,
+                from_chat_id=message.chat_id,
+                message_id=message.message_id
+            )
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\nТекст: {html_lib.escape(text[:150])}\n<i>Бот НЕ опубликовал это в канал.</i>",
+                parse_mode="HTML"
+            )
+            await context.bot.send_message(
+                chat_id=message.chat_id,
+                reply_to_message_id=message.message_id,
+                text="Здравствуйте! По вопросам публикации и стоимости объявлений — напишите в личные сообщения канала."
+            )
+        except Exception as e:
+            print(f"❌ Ошибка обработки вопроса: {e}")
         return
 
     classification = await classify_message(text, message.chat_id, bot=context.bot, file_id=file_id)
