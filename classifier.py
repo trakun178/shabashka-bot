@@ -317,7 +317,14 @@ async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot
         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
     headers = {"Authorization": f"Bearer {QWEN_API_KEY}", "Content-Type": "application/json"}
-    models_to_try = ["qwen-vl-max", "qwen-vl-plus"]  # ✅ убрана несуществующая Qwen3.7-Plus
+    models_to_try = [
+        "qwen3-vl-plus",          # новое поколение VL
+        "qwen3-vl-flash",
+        "qwen2.5-vl-72b-instruct",
+        "qwen2.5-vl-32b-instruct",
+        "qwen-vl-max",            # старое поколение (если ещё живо)
+        "qwen-vl-plus",
+    ]
     urls_to_try = [
         "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
         "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
@@ -376,7 +383,13 @@ async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bo
 
     url = "https://api.z.ai/api/paas/v4/chat/completions"
     headers = {"Authorization": f"Bearer {ZHIPU_API_KEY}", "Content-Type": "application/json"}
-    vision_models = ["glm-4v-flash", "glm-4v-plus", "glm-4v"]  # ✅ только vision-модели
+    vision_models = [
+        "glm-4.5v",      # ✅ актуальная vision-модель Zhipu (z.ai)
+        "glm-4.6v",
+        "glm-4v-flash",
+        "glm-4v-plus",
+        "glm-4v",
+    ]
 
     for model_name in vision_models:
         payload = {
@@ -431,7 +444,12 @@ async def _classify_with_gemini(message_text: str, images: list, chat_id: int, b
         "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300, "responseMimeType": "application/json"}
     }
 
-    gemini_models = ["gemini-2.0-flash-lite", "gemini-2.0-flash", "gemini-flash-latest", "gemini-1.5-flash"]
+    gemini_models = [
+        "gemini-2.5-flash-lite",   # ✅ актуальное поколение 2.5
+        "gemini-2.5-flash",
+        "gemini-flash-latest",
+        "gemini-2.5-pro",
+    ]
     for gmodel in gemini_models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={GEMINI_API_KEY}"
         for attempt, delay in enumerate([0, 5], 1):
@@ -456,14 +474,12 @@ async def _classify_with_gemini(message_text: str, images: list, chat_id: int, b
                     print("⚠️ Gemini: невалидный JSON — следующая модель")
                     break
             except httpx.HTTPStatusError as e:
-                print(f"❌ Gemini HTTP {e.response.status_code}: {e.response.text[:150]}")
-                if e.response.status_code == 429:
-                    await asyncio.sleep(delay)
+                code = e.response.status_code
+                print(f"❌ Gemini HTTP {code}: {e.response.text[:150]}")
+                if code in (429, 503):          # ✅ 503 = временно перегружен, ждём и повторяем
+                    await asyncio.sleep(delay + 3)
                     continue
-                break
-            except Exception as e:
-                print(f"❌ Gemini ошибка ({gmodel}): {e}")
-                break
+                break                            # 404 и прочие → следующая модель
     print("❌ Gemini не справился")
     return None
 
