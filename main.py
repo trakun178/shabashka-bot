@@ -45,7 +45,6 @@ if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID])
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 MSK = pytz_timezone('Europe/Moscow')
 
-# ✅ Телефон: ловит +7999..., +7 949 478-32-54, 8999..., +380...
 PHONE_PATTERN = re.compile(r'(\+\d[\d\s\-\(\)]{6,17}\d|\b8[\d\s\-\(\)]{9,15}\d)')
 
 ADMIN_KEYWORDS = [
@@ -97,7 +96,6 @@ META_QUESTION_PATTERNS = [
     r"можно\s*(ли\s*)?(опубликовать|разместить)",
     r"хочу\s*(разместить|опубликовать)",
     r"подскажите.*?(опубликовать|разместить|стоимость|цена)",
-    # ✅ НОВОЕ: вопросы об условиях публикации в любых формулировках
     r"(какие|каковы|каких)\s*.{0,30}услови",
     r"услови.{0,60}(опублик|размест|публикац)",
     r"(чтоб|чтобы)\s*.{0,40}(опублик|размест)",
@@ -116,8 +114,8 @@ OFFER_WORDS = [
 
 WORK_LOCK_HOURS = 24
 DELAY_SECONDS = 60
-AUTO_PUBLISH_CONFIDENCE = 85  # 🎯 порог автопубликации
-HAMMING_MAX = 8  # ✅ ТЕПЕРЬ НА УРОВНЕ МОДУЛЯ (было внутри функции — ломало дубли)
+AUTO_PUBLISH_CONFIDENCE = 85
+HAMMING_MAX = 8  # ✅ НА УРОВНЕ МОДУЛЯ
 
 album_cache = {}
 ALBUM_CACHE_TTL = 90
@@ -245,7 +243,6 @@ def get_message_content(message) -> tuple:
 
 
 async def extract_phone(text: str) -> str:
-    """Извлекает телефон и нормализует до цифр: 79494783254."""
     if not text:
         return ""
     match = PHONE_PATTERN.search(text)
@@ -258,7 +255,6 @@ async def extract_phone(text: str) -> str:
 
 
 def normalize_text(text: str) -> str:
-    """Убирает телефоны, @username, ссылки, знаки — оставляет чистый смысл."""
     if not text:
         return ""
     t = text.lower()
@@ -286,20 +282,8 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
 
     try:
-        # 1. Точный дубль текста — SERVICE и SEARCH, без требования контактов
-        if category in ['SERVICE', 'SEARCH'] and text and len(text.strip()) > 10:
-            dup = supabase.table('published_posts').select('id')\
-                .eq('post_text', text)\
-                .gte('published_at', today_start.isoformat())\
-                .lte('published_at', now_msk.isoformat())\
-                .execute()
-            if dup.data:
-                return (False, "Дубликат текста (уже было сегодня)")
-
-        if category not in ['SERVICE', 'SEARCH']:
-            return (True, "OK")
-
-        # 2. ✅ ДУБЛЬ ФОТО по перцептуальному хешу (ловит перезагруженное фото!)
+        # ✅ 1. ДУБЛЬ ФОТО по хешу — ПЕРВЫМ и для ЛЮБОЙ категории
+        # (ловит даже когда Vision упал и пост стал COMMERCIAL)
         if image_hash:
             rows = supabase.table('published_posts').select('image_hash')\
                 .gte('published_at', today_start.isoformat())\
@@ -309,17 +293,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
                 if r.get('image_hash') and hash_distance(image_hash, r['image_hash']) <= HAMMING_MAX:
                     return (False, "Дубликат фото (тот же образ)")
 
-        # 3. Дубль по телефону
-        if phone:
-            dup = supabase.table('published_posts').select('id')\
-                .eq('phone', phone).eq('post_type', category)\
-                .gte('published_at', today_start.isoformat())\
-                .lte('published_at', now_msk.isoformat())\
-                .execute()
-            if dup.data:
-                return (False, f"Дубликат по телефону ({category})")
-
-        # 4. Дубль по file_id (если фото переслали, а не перезагрузили)
+        # ✅ 2. Дубль по file_id — тоже для любой категории
         if file_id:
             try:
                 dup = supabase.table('published_posts').select('id')\
@@ -330,6 +304,29 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
                     return (False, "Дубликат по медиафайлу")
             except Exception:
                 pass
+
+        if category not in ['SERVICE', 'SEARCH']:
+            return (True, "OK")
+
+        # 3. Точный дубль текста
+        if text and len(text.strip()) > 10:
+            dup = supabase.table('published_posts').select('id')\
+                .eq('post_text', text)\
+                .gte('published_at', today_start.isoformat())\
+                .lte('published_at', now_msk.isoformat())\
+                .execute()
+            if dup.data:
+                return (False, "Дубликат текста (уже было сегодня)")
+
+        # 4. Дубль по телефону
+        if phone:
+            dup = supabase.table('published_posts').select('id')\
+                .eq('phone', phone).eq('post_type', category)\
+                .gte('published_at', today_start.isoformat())\
+                .lte('published_at', now_msk.isoformat())\
+                .execute()
+            if dup.data:
+                return (False, f"Дубликат по телефону ({category})")
 
         # 5. Умные текстовые дубли (нормализация + ИИ)
         if text and len(text.strip()) > 10:
@@ -354,7 +351,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
                 if is_dup:
                     return (False, f"ИИ: дубликат ({ai_reason[:60]})")
 
-        # 6. ✅ ЛИМИТЫ ПО ПОЛЬЗОВАТЕЛЮ: 1 SERVICE и 1 SEARCH в день
+        # 6. Лимиты: 1 SERVICE и 1 SEARCH в день на пользователя
         if category in ['SERVICE', 'SEARCH']:
             posts = supabase.table('published_posts').select('id')\
                 .eq('user_id', user_id).eq('post_type', category)\
@@ -441,7 +438,7 @@ class FakeMessage:
 
 async def save_post_to_db(message, forwarded, user_id, username, phone, text,
                           category, media_type, file_id, image_hash: str = ""):
-    """✅ Явно пишем published_at и image_hash — иначе дубли не находятся!"""
+    """✅ published_at + image_hash пишутся всегда."""
     _msg = message or forwarded
     post_data = {
         'message_id': _msg.message_id if _msg else 0,
@@ -475,6 +472,36 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text,
             print("✅ Сохранено в БД (упрощённо)")
         except Exception as e2:
             print(f"❌ Повторная ошибка сохранения: {e2}")
+
+
+async def _route_as_question(message, chat_id, user_id, username, first_name, text, context):
+    """Единая обработка вопросов о публикации (группа и ЛС)."""
+    print(f"❓ [ВОПРОС] Это вопрос, а не объявление: {text[:60]}")
+    try:
+        if chat_id == MESSAGE_CHANNEL_ID:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                reply_to_message_id=message.message_id,
+                text=f"Здравствуйте, {first_name}! Пришлите, пожалуйста, ваше объявление (текстом или фото) — я передам его на публикацию. Администратор ответит вам по цене и условиям лично."
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                reply_to_message_id=message.message_id,
+                text=f"Здравствуйте, {first_name}! По вопросам публикации и стоимости объявлений — напишите в личные сообщения канала."
+            )
+        await context.bot.forward_message(
+            chat_id=ADMIN_USER_ID,
+            from_chat_id=chat_id,
+            message_id=message.message_id
+        )
+        await context.bot.send_message(
+            chat_id=ADMIN_USER_ID,
+            text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\nТекст: {html_lib.escape(text[:150])}\n<i>Бот НЕ опубликовал это в канал.</i>",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        print(f"❌ Ошибка обработки вопроса: {e}")
 
 
 # === ОБРАБОТЧИКИ СООБЩЕНИЙ ===
@@ -539,33 +566,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ✅ ЗАЩИТА: вопросы о публикации/цене НЕ публикуются
-    if text and not file_id and (is_meta_question(text) or is_question_without_offer(text)):
-        print(f"❓ [ВОПРОС] Это вопрос, а не объявление: {text[:60]}")
-        try:
-            if chat_id == MESSAGE_CHANNEL_ID:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    reply_to_message_id=message.message_id,
-                    text=f"Здравствуйте, {first_name}! Пришлите, пожалуйста, ваше объявление (текстом или фото) — я передам его на публикацию. Администратор ответит вам по цене и условиям лично."
-                )
-            else:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    reply_to_message_id=message.message_id,
-                    text=f"Здравствуйте, {first_name}! По вопросам публикации и стоимости объявлений — напишите в личные сообщения канала."
-                )
-            await context.bot.forward_message(
-                chat_id=ADMIN_USER_ID,
-                from_chat_id=chat_id,
-                message_id=message.message_id
-            )
-            await context.bot.send_message(
-                chat_id=ADMIN_USER_ID,
-                text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\nТекст: {html_lib.escape(text[:150])}\n<i>Бот НЕ опубликовал это в канал.</i>",
-                parse_mode="HTML"
-            )
-        except Exception as e:
-            print(f"❌ Ошибка обработки вопроса: {e}")
+    if text and (is_meta_question(text) or is_question_without_offer(text)):
+        await _route_as_question(message, chat_id, user_id, username, first_name, text, context)
         return
 
     lower_text = (text or "").lower()
@@ -697,26 +699,18 @@ async def handle_album(chat_id, messages, user_id, username, context):
         print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
         return
 
+    # ✅ ВТОРАЯ ЗАЩИТА: вопрос о публикации не публикуется
+    if combined_text and is_meta_question(combined_text):
+        await _route_as_question(first_msg, chat_id, user_id, username, username or "друг", combined_text, context)
+        return
+
     classification = await classify_album(combined_text, messages, chat_id, context.bot)
     category = classification['category']
     reason = classification['reason']
     confidence = int(classification.get('confidence', 100) or 100)
     print(f"🤖 ИИ (альбом): {category} | {reason} | уверенность {confidence}%")
 
-    if combined_text and is_meta_question(combined_text):
-        print(f"❓ [ВОПРОС] Альбом-вопрос не публикуется: {combined_text[:60]}")
-        try:
-            await context.bot.forward_message(chat_id=ADMIN_USER_ID, from_chat_id=chat_id, message_id=first_msg.message_id)
-            await context.bot.send_message(
-                chat_id=ADMIN_USER_ID,
-                text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\n<i>Бот НЕ опубликовал это в канал.</i>",
-                parse_mode="HTML"
-            )
-        except Exception as e:
-            print(f"❌ Ошибка: {e}")
-        return
-
-    # ✅ ХЕШ ПЕРВОГО ФОТО для поиска дублей
+    # ✅ ХЕШ ПЕРВОГО ФОТО
     image_hash = ""
     if all_media and all_media[0][0] == 'photo':
         image_hash = await compute_image_hash(all_media[0][1], context.bot) or ""
@@ -837,27 +831,10 @@ async def process_single_message(message, user_id, username, text, media_type, f
         print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
         return
 
-        # ✅ ВТОРАЯ ЗАЩИТА: вопрос о публикации никогда не публикуется автоматически
+    # ✅ ВТОРАЯ ЗАЩИТА: вопрос о публикации никогда не публикуется
     if text and is_meta_question(text):
-        print(f"❓ [ВОПРОС] Повторная защита сработала: {text[:60]}")
-        try:
-            await context.bot.forward_message(
-                chat_id=ADMIN_USER_ID,
-                from_chat_id=message.chat_id,
-                message_id=message.message_id
-            )
-            await context.bot.send_message(
-                chat_id=ADMIN_USER_ID,
-                text=f"❓ <b>Вопрос от подписчика (НЕ объявление)</b>\nПользователь: @{username or user_id}\nТекст: {html_lib.escape(text[:150])}\n<i>Бот НЕ опубликовал это в канал.</i>",
-                parse_mode="HTML"
-            )
-            await context.bot.send_message(
-                chat_id=message.chat_id,
-                reply_to_message_id=message.message_id,
-                text="Здравствуйте! По вопросам публикации и стоимости объявлений — напишите в личные сообщения канала."
-            )
-        except Exception as e:
-            print(f"❌ Ошибка обработки вопроса: {e}")
+        first_name = message.from_user.first_name or "друг" if message.from_user else "друг"
+        await _route_as_question(message, message.chat_id, user_id, username, first_name, text, context)
         return
 
     classification = await classify_message(text, message.chat_id, bot=context.bot, file_id=file_id)
@@ -866,7 +843,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
     confidence = int(classification.get('confidence', 100) or 100)
     print(f"🤖 ИИ: {category} | {reason} | уверенность {confidence}%")
 
-    # ✅ ХЕШ ФОТО для поиска дублей (теперь реально вычисляется!)
+    # ✅ ХЕШ ФОТО/ВИДЕО — теперь реально вычисляется
     image_hash = ""
     if media_type in ('photo', 'video') and file_id:
         image_hash = await compute_image_hash(file_id, context.bot) or ""
