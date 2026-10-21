@@ -28,7 +28,6 @@ GROQ_MODELS = [
     "llama-3.3-70b-versatile",
 ]
 
-# ✅ Ссылки: всё КРОМЕ @username = COMMERCIAL
 URL_PATTERN = re.compile(
     r'(https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|tg://\S+)',
     re.IGNORECASE
@@ -201,12 +200,12 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 - ВОПРОСЫ о публикации/условиях/цене размещения ("какие условия", "чтоб опубликовали", "сколько стоит размещение") = COMMERCIAL. Это НЕ услуга!
 - МАГАЗИНЫ И ПРОДАЖА ТОВАРОВ: двери/окна/мебель как товар, "большой выбор", "ассортимент", "в наличии", "каталог" = COMMERCIAL.
 - Офф-топ: автоуслуги, автосервис, шиномонтаж, выкуп авто, такси, юрист, программист, салоны/студии/тату.
-- Финансы: обналичка, "помогу заработать", "дам денег", кредиты, крипта.
+- Финансы: обналичка, "помогу заработать", "дам денег", кредиты, займы, крипта.
 - Ссылки, реклама других каналов, мемы, болтовня.
 
 КРИТИЧЕСКИ ВАЖНО (= SERVICE):
 - Свои услуги/работы из тематики (включая установку дверей/окон как работу), даже с ценами, телефонами, Viber/WhatsApp, @контактом.
-- На фото выполненные работы, инструменты, прайс на УСЛУГИ = SERVICE.
+- На фото видны выполненные работы, инструменты, прайс на УСЛУГИ, рекламный баннер СВОЕЙ услуги с телефоном = SERVICE.
 
 ИНСТРУКЦИЯ: 1) это вопрос о публикации, товар/магазин или услуга из тематики? 2) уверенность 0-100; <50 → COMMERCIAL.
 
@@ -302,7 +301,66 @@ def _quick_service_check(text: str) -> dict | None:
 
 
 # ============================================================
-# 1) Qwen Vision — ✅ ИСПРАВЛЕНО: реальные модели, цепочка не обрывается
+# 1) Gemini Vision — ✅ ПЕРВЫМ (ключ рабочий, модели 2.5 актуальны)
+# ============================================================
+
+async def _classify_with_gemini(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
+    if not GEMINI_API_KEY:
+        return None
+    knowledge = await get_channel_knowledge(chat_id)
+    prompt = _build_vision_prompt(knowledge, message_text)
+
+    parts: list = []
+    for img_bytes in images:
+        b64 = base64.b64encode(img_bytes).decode('utf-8')
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+    parts.append({"text": prompt})
+
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300, "responseMimeType": "application/json"}
+    }
+
+    gemini_models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-pro"]
+    for gmodel in gemini_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={GEMINI_API_KEY}"
+        for attempt, delay in enumerate([0, 6], 1):
+            try:
+                print(f"🔍 Gemini ({gmodel}) попытка {attempt}...")
+                async with httpx.AsyncClient(timeout=40) as client:
+                    resp = await client.post(url, json=payload)
+                    if resp.status_code == 404:
+                        print(f"⚠️ Gemini {gmodel} не существует (404) — следующая модель")
+                        break
+                    if resp.status_code in (429, 503):
+                        print(f"⚠️ Gemini {gmodel} HTTP {resp.status_code} (перегруз) — ждём и повторяем")
+                        await asyncio.sleep(delay + 3)
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    text = data["candidates"][0]["content"]["parts"][0]["text"]
+                    print(f"📩 Gemini ответил ({gmodel}): {text[:100]}")
+                    result = _parse_json_response(text)
+                    if result:
+                        return result
+                    print("⚠️ Gemini: невалидный JSON — следующая модель")
+                    break
+            except httpx.HTTPStatusError as e:
+                code = e.response.status_code
+                print(f"❌ Gemini HTTP {code}: {e.response.text[:150]}")
+                if code in (429, 503):
+                    await asyncio.sleep(delay + 3)
+                    continue
+                break
+            except Exception as e:
+                print(f"❌ Gemini ошибка ({gmodel}): {e}")
+                break
+    print("❌ Gemini не справился → Qwen")
+    return None
+
+
+# ============================================================
+# 2) Qwen Vision — ✅ актуальные модели qwen3-vl / qwen2.5-vl
 # ============================================================
 
 async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
@@ -318,16 +376,13 @@ async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot
 
     headers = {"Authorization": f"Bearer {QWEN_API_KEY}", "Content-Type": "application/json"}
     models_to_try = [
-        "qwen3-vl-plus",          # новое поколение VL
-        "qwen3-vl-flash",
-        "qwen2.5-vl-72b-instruct",
-        "qwen2.5-vl-32b-instruct",
-        "qwen-vl-max",            # старое поколение (если ещё живо)
-        "qwen-vl-plus",
+        "qwen3-vl-plus", "qwen3-vl-flash",
+        "qwen2.5-vl-72b-instruct", "qwen2.5-vl-32b-instruct",
+        "qwen-vl-max", "qwen-vl-plus",
     ]
     urls_to_try = [
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",
         "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
     ]
 
     for url in urls_to_try:
@@ -358,7 +413,7 @@ async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot
                     if result:
                         return result
                     print("⚠️ Qwen: невалидный JSON — пробую дальше")
-                    continue  # ✅ было return None
+                    continue
             except Exception as e:
                 print(f"❌ Qwen ошибка ({model_name}): {e}")
                 continue
@@ -367,7 +422,7 @@ async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot
 
 
 # ============================================================
-# 2) Zhipu — ✅ ИСПРАВЛЕНО: ВИЗИОН-модели (glm-4v-*), а не текстовые
+# 3) Zhipu — ✅ vision-модели glm-4.5v / glm-4.6v для api.z.ai
 # ============================================================
 
 async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
@@ -383,13 +438,7 @@ async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bo
 
     url = "https://api.z.ai/api/paas/v4/chat/completions"
     headers = {"Authorization": f"Bearer {ZHIPU_API_KEY}", "Content-Type": "application/json"}
-    vision_models = [
-        "glm-4.5v",      # ✅ актуальная vision-модель Zhipu (z.ai)
-        "glm-4.6v",
-        "glm-4v-flash",
-        "glm-4v-plus",
-        "glm-4v",
-    ]
+    vision_models = ["glm-4.5v", "glm-4.6v", "glm-4v-flash", "glm-4v-plus"]
 
     for model_name in vision_models:
         payload = {
@@ -415,72 +464,11 @@ async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bo
                 if result:
                     return result
                 print("⚠️ Zhipu: невалидный JSON — пробую дальше")
-                continue  # ✅ было return None
+                continue
         except Exception as e:
             print(f"❌ Zhipu ошибка ({model_name}): {e}")
             continue
-    print("❌ Zhipu не справился → Gemini")
-    return None
-
-
-# ============================================================
-# 3) Gemini — ✅ ИСПРАВЛЕНО: список моделей с фолбэком при 404
-# ============================================================
-
-async def _classify_with_gemini(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
-    if not GEMINI_API_KEY:
-        return None
-    knowledge = await get_channel_knowledge(chat_id)
-    prompt = _build_vision_prompt(knowledge, message_text)
-
-    parts: list = []
-    for img_bytes in images:
-        b64 = base64.b64encode(img_bytes).decode('utf-8')
-        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
-    parts.append({"text": prompt})
-
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300, "responseMimeType": "application/json"}
-    }
-
-    gemini_models = [
-        "gemini-2.5-flash-lite",   # ✅ актуальное поколение 2.5
-        "gemini-2.5-flash",
-        "gemini-flash-latest",
-        "gemini-2.5-pro",
-    ]
-    for gmodel in gemini_models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={GEMINI_API_KEY}"
-        for attempt, delay in enumerate([0, 5], 1):
-            try:
-                print(f"🔍 Gemini ({gmodel}) попытка {attempt}...")
-                async with httpx.AsyncClient(timeout=30) as client:
-                    resp = await client.post(url, json=payload)
-                    if resp.status_code == 404:
-                        print(f"⚠️ Gemini {gmodel} не существует (404) — следующая модель")
-                        break
-                    if resp.status_code == 429:
-                        print(f"⚠️ Gemini 429, ждём {delay}с...")
-                        await asyncio.sleep(delay)
-                        continue
-                    resp.raise_for_status()
-                    data = resp.json()
-                    text = data["candidates"][0]["content"]["parts"][0]["text"]
-                    print(f"📩 Gemini ответил ({gmodel}): {text[:100]}")
-                    result = _parse_json_response(text)
-                    if result:
-                        return result
-                    print("⚠️ Gemini: невалидный JSON — следующая модель")
-                    break
-            except httpx.HTTPStatusError as e:
-                code = e.response.status_code
-                print(f"❌ Gemini HTTP {code}: {e.response.text[:150]}")
-                if code in (429, 503):          # ✅ 503 = временно перегружен, ждём и повторяем
-                    await asyncio.sleep(delay + 3)
-                    continue
-                break                            # 404 и прочие → следующая модель
-    print("❌ Gemini не справился")
+    print("❌ Zhipu не справился")
     return None
 
 
@@ -562,12 +550,13 @@ async def is_duplicate_by_ai(new_text: str, old_texts: list) -> tuple:
 
 
 async def _classify_image(message_text: str, images: list, chat_id: int, bot=None) -> dict | None:
-    for name, fn in [("Qwen", _classify_with_qwen), ("Zhipu", _classify_with_zhipu), ("Gemini", _classify_with_gemini)]:
+    # ✅ Порядок: Gemini (ключ рабочий) → Qwen → Zhipu
+    for name, fn in [("Gemini", _classify_with_gemini), ("Qwen", _classify_with_qwen), ("Zhipu", _classify_with_zhipu)]:
         result = await fn(message_text, images, chat_id, bot=bot)
         if result:
             print(f"🤖 {name} Vision: {result['category']} | conf={result['confidence']}%")
             return result
-    await _notify_admin(bot, "⚠️ <b>Все Vision API упали!</b> Qwen, Zhipu, Gemini не ответили.")
+    await _notify_admin(bot, "⚠️ <b>Все Vision API упали!</b> Gemini, Qwen, Zhipu не ответили.")
     return None
 
 
