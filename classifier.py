@@ -211,8 +211,8 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 
 Сообщение: "{message_text or '(фото без текста)'}"
 
-Ответь СТРОГО в JSON:
-{{"category": "SERVICE|SEARCH|COMMERCIAL", "reason": "кратко", "thinking": "1. ... 2. ...", "confidence": 85}}"""
+Ответь СТРОГО в JSON (кратко!):
+{{"category": "SERVICE|SEARCH|COMMERCIAL", "reason": "максимум 15 слов", "thinking": "максимум 25 слов", "confidence": 85}}"""
 
 
 def _parse_json_response(text: str) -> dict | None:
@@ -225,23 +225,27 @@ def _parse_json_response(text: str) -> dict | None:
     if text.endswith("```"):
         text = text[:-3]
     text = text.strip()
-    try:
-        parsed = json.loads(text)
-        category = parsed.get("category", "COMMERCIAL")
-        if category not in ["SERVICE", "SEARCH", "COMMERCIAL"]:
-            category = "COMMERCIAL"
+
+    # ✅ Попытка восстановить обрезанный JSON
+    for attempt_text in [text, text + '"', text + '"}', text + '"}}']:
         try:
-            confidence = max(0, min(100, int(parsed.get("confidence", 50))))
-        except Exception:
-            confidence = 50
-        return {
-            "category": category,
-            "reason": parsed.get("reason", ""),
-            "thinking": parsed.get("thinking", ""),
-            "confidence": confidence
-        }
-    except json.JSONDecodeError:
-        return None
+            parsed = json.loads(attempt_text)
+            category = parsed.get("category", "COMMERCIAL")
+            if category not in ["SERVICE", "SEARCH", "COMMERCIAL"]:
+                category = "COMMERCIAL"
+            try:
+                confidence = max(0, min(100, int(parsed.get("confidence", 50))))
+            except Exception:
+                confidence = 50
+            return {
+                "category": category,
+                "reason": parsed.get("reason", ""),
+                "thinking": parsed.get("thinking", ""),
+                "confidence": confidence
+            }
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 def _check_links(text: str) -> dict | None:
@@ -318,7 +322,7 @@ async def _classify_with_gemini(message_text: str, images: list, chat_id: int, b
 
     payload = {
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300, "responseMimeType": "application/json"}
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600, "responseMimeType": "application/json"}
     }
 
     gemini_models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-pro"]
@@ -391,7 +395,7 @@ async def _classify_with_qwen(message_text: str, images: list, chat_id: int, bot
                 "model": model_name,
                 "messages": [{"role": "user", "content": content}],
                 "temperature": 0.1,
-                "max_tokens": 300
+                "max_tokens": 600
             }
             try:
                 print(f"🔍 Qwen Vision ({model_name})...")
@@ -452,8 +456,8 @@ async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bo
             async with httpx.AsyncClient(timeout=30) as client:
                 resp = await client.post(url, json=payload, headers=headers)
                 if resp.status_code == 429:
-                    print("⚠️ Zhipu 429")
-                    return None
+                 print("⚠️ Zhipu 429 — пробую следующую модель")
+                 continue
                 if resp.status_code != 200:
                     print(f"⚠️ Zhipu {model_name} HTTP {resp.status_code}: {resp.text[:120]}")
                     continue
