@@ -15,10 +15,7 @@ GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
 ZHIPU_API_KEY = os.getenv('ZHIPU_API_KEY', '')
 QWEN_API_KEY = os.getenv('QWEN_API_KEY', '')
 
-try:
-    _RESAMPLE = Image.Resampling.LANCZOS
-except AttributeError:
-    _RESAMPLE = Image.LANCZOS
+_RESAMPLE = Image.Resampling.LANCZOS  # Pillow>=10 по requirements.txt
 
 GROQ_MODELS = [
     "meta-llama/llama-4-scout-17b-16e-instruct",
@@ -159,7 +156,7 @@ def perceptual_hash(img_bytes: bytes) -> str | None:
     try:
         img = Image.open(io.BytesIO(img_bytes)).convert('L')
         img = img.resize((9, 8), _RESAMPLE)
-        px = list(img.getdata())
+        px = img.tobytes()  # ✅ для режима 'L' каждый байт = пиксель; типизация чистая
         bits = []
         for r in range(8):
             for c in range(8):
@@ -449,7 +446,7 @@ async def _classify_with_zhipu(message_text: str, images: list, chat_id: int, bo
             "model": model_name,
             "messages": [{"role": "user", "content": content}],
             "temperature": 0.1,
-            "max_tokens": 300
+            "max_tokens": 600
         }
         try:
             print(f"🔍 Zhipu Vision ({model_name})...")
@@ -564,7 +561,7 @@ async def _classify_image(message_text: str, images: list, chat_id: int, bot=Non
     return None
 
 
-async def classify_message(message_text: str, chat_id: int, bot=None, file_id: str = None) -> dict:
+async def classify_message(message_text: str, chat_id: int, bot=None, file_id: str | None = None) -> dict:
     links = _check_links(message_text)
     if links:
         return links
