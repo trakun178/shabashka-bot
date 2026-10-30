@@ -7,11 +7,14 @@ import asyncio
 import httpx
 from PIL import Image
 from groq import Groq
-from supabase import create_client
+from supabase import create_client  # type: ignore[import-untyped]
 from knowledge import get_channel_knowledge
 
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
-supabase = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
+supabase = create_client(
+    os.getenv("SUPABASE_URL") or "",
+    os.getenv("SUPABASE_KEY") or ""
+)
 
 ADMIN_ID = int(os.getenv('ADMIN_USER_ID') or '0')
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')

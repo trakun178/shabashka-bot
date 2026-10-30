@@ -10,7 +10,7 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
     ContextTypes, CallbackQueryHandler, TypeHandler
 )
-from supabase import create_client
+from supabase import create_client  # type: ignore[import-untyped]
 from pytz import timezone as pytz_timezone
 
 from knowledge import learn_channel_knowledge, get_channel_knowledge
@@ -300,7 +300,7 @@ async def recall_category(text: str, image_hash: str) -> tuple | None:
 
 
 async def check_duplicate_today(user_id: int, username: str, phone: str, text: str,
-                                file_id: str = None, category: str = "", image_hash: str = "") -> tuple:
+                                file_id: str | None = None, category: str = "", image_hash: str = "") -> tuple:
     now_msk = datetime.now(MSK)
     today_msk = now_msk.date()
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
@@ -313,9 +313,9 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
                 .not_.is_('image_hash', 'null')\
                 .execute()
             for r in (rows.data or []):
-                if r.get('image_hash') and hash_distance(image_hash, r['image_hash']) <= HAMMING_MAX:
-                    who = "тем же пользователем" if r.get('user_id') == user_id else "другим пользователем"
-                    return (False, f"Дубликат фото за сегодня ({who})")
+                old_hash = r.get('image_hash') or ''
+                if old_hash and hash_distance(image_hash, old_hash) <= HAMMING_MAX:
+                  return (False, "Дубликат фото (тот же образ)")
 
         # ✅ 2. Дубль по file_id — для любой категории
         if file_id:
@@ -408,7 +408,7 @@ async def is_user_in_work(user_id: int) -> dict | None:
     return None
 
 
-async def add_to_moderation_queue(user_id: int, username: str, admin_id: int,
+async def add_to_moderation_queue(user_id: int, username: str | None, admin_id: int,
                                    chat_id: int, message_id: int,
                                    category: str, reason: str):
     try:
@@ -931,7 +931,9 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if query is None:
         return
     await query.answer()
-    data = query.data
+    data = query.data or ""
+    if not data:
+        return
 
     # 🎓 ОБУЧЕНИЕ: сохранить пример в training_examples
     if data.startswith('teachS_') or data.startswith('teachC_'):
