@@ -124,6 +124,7 @@ WORK_LOCK_HOURS = 24
 DELAY_SECONDS = 60
 AUTO_PUBLISH_CONFIDENCE = 85
 HAMMING_MAX = 8  # ✅ НА УРОВНЕ МОДУЛЯ
+FORCE_REVIEW_MEDIA = ('video', 'video_note')  # 🎬 видео/шортс — всегда ручная проверка
 
 album_cache = {}
 ALBUM_CACHE_TTL = 90
@@ -726,12 +727,13 @@ async def handle_album(chat_id, messages, user_id, username, context):
         if image_hash:
             print(f"🔖 Хеш альбома: {image_hash[:16]}...")
 
-    # 🧠 ПАМЯТЬ: тот же альбом уже был?
+    # 🧠 ПАМЯТЬ: тот же альбом уже был
     recalled = await recall_category(combined_text, image_hash)
     if recalled:
         category, src = recalled
         reason = f"Память: этот альбом уже публиковался/проверялся ({src})"
         confidence = 97
+        classification = {"thinking": "", "confidence": confidence}
         print(f"🧠 Память (альбом): {category} по {src}")
     else:
         classification = await classify_album(combined_text, messages, chat_id, context.bot)
@@ -758,7 +760,14 @@ async def handle_album(chat_id, messages, user_id, username, context):
         return
 
     night_mode = not is_working_hours()
-    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE
+
+    # 🎬 Видео/шортс/GIF в альбоме → только ручная проверка
+    has_force_media = any(mt in FORCE_REVIEW_MEDIA for mt, _ in all_media)
+    if has_force_media:
+        print(f"🎬 В альбоме есть видео/GIF — принудительно на ручную проверку")
+    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE and not has_force_media
+    if has_force_media and category in ['SERVICE', 'SEARCH']:
+        reason = f"🎬 Медиа: видео/GIF в альбоме — всегда ручная проверка. ИИ: {reason}"
 
     if auto_publish:
         try:
@@ -805,13 +814,15 @@ async def handle_album(chat_id, messages, user_id, username, context):
                 'phone': phone, 'media': all_media, 'image_hash': image_hash,
             }
 
+            thinking_block = _fmt_thinking(classification)
             await context.bot.send_message(
                 chat_id=ADMIN_USER_ID,
                 text=(
                     f"⚠️ <b>Альбом требует проверки!</b> ({len(messages)} фото)\n"
                     f"Категория: <code>{category}</code>\n"
                     f"🎯 Уверенность: <b>{confidence}%</b> (порог {AUTO_PUBLISH_CONFIDENCE}%)\n"
-                    f"Причина ИИ: <i>{html_lib.escape(reason)}</i>\n"
+                    f"Причина: <i>{html_lib.escape(reason)}</i>\n"
+                    f"{thinking_block}"
                     f"Пользователь: @{username or user_id}\n"
                     f"{'🌙 Ночное время' if night_mode else ''}\n"
                     f"<i>🎓 Кнопками «Это УСЛУГА / Это КОММЕРЦИЯ» вы обучаете бота.</i>"
@@ -841,22 +852,24 @@ async def process_single_message(message, user_id, username, text, media_type, f
         await _route_as_question(message, message.chat_id, user_id, username, first_name, text, context)
         return
 
-    # ✅ ХЕШ ФОТО/ВИДЕО
+    # ✅ ХЕШ только для фото
     image_hash = ""
-    if media_type in ('photo', 'video') and file_id:
+    if media_type == 'photo' and file_id:
         image_hash = await compute_image_hash(file_id, context.bot) or ""
         if image_hash:
             print(f"🔖 Хеш фото: {image_hash[:16]}...")
 
-    # 🧠 ПАМЯТЬ: тот же пост уже был → стабильная категория
+    # 🧠 ПАМЯТЬ: тот же пост уже был
     recalled = await recall_category(text, image_hash)
     if recalled:
         category, src = recalled
         reason = f"Память: этот пост уже публиковался/проверялся ранее ({src})"
         confidence = 97
+        classification = {"thinking": "", "confidence": confidence}
         print(f"🧠 Память: {category} по {src}")
     else:
-        classification = await classify_message(text, message.chat_id, bot=context.bot, file_id=file_id)
+        vision_file_id = file_id if media_type == 'photo' else None
+        classification = await classify_message(text, message.chat_id, bot=context.bot, file_id=vision_file_id)
         category = classification['category']
         reason = classification['reason']
         confidence = int(classification.get('confidence', 100) or 100)
@@ -877,7 +890,14 @@ async def process_single_message(message, user_id, username, text, media_type, f
         return
 
     night_mode = not is_working_hours()
-    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE
+
+    # 🎬 Видео/шортс/GIF → только ручная проверка
+    force_review = media_type in FORCE_REVIEW_MEDIA
+    if force_review:
+        print(f"🎬 Видео/шортс/GIF — принудительно на ручную проверку")
+    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE and not force_review
+    if force_review and category in ['SERVICE', 'SEARCH']:
+        reason = f"🎬 Медиа: видео/шортс/GIF — всегда ручная проверка. ИИ: {reason}"
 
     if auto_publish:
         try:
@@ -916,8 +936,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
         except Exception as db_err:
             print(f"⚠️ Ошибка сохранения модерации в БД: {db_err}")
 
-        thinking_block = _fmt_thinking({'thinking': reason if recalled else ''}) if recalled else _fmt_thinking(locals().get('classification', {}))
-
+        thinking_block = _fmt_thinking(classification)
         await context.bot.send_message(
             chat_id=ADMIN_USER_ID,
             text=(
@@ -925,6 +944,7 @@ async def process_single_message(message, user_id, username, text, media_type, f
                 f"Категория: <code>{category}</code>\n"
                 f"🎯 Уверенность: <b>{confidence}%</b> (порог {AUTO_PUBLISH_CONFIDENCE}%)\n"
                 f"Причина: <i>{html_lib.escape(reason)}</i>\n"
+                f"{thinking_block}"
                 f"Пользователь: @{username or user_id}\n"
                 f"{'🌙 Ночное время' if night_mode else ''}\n"
                 f"<i>🎓 Кнопками «Это УСЛУГА / Это КОММЕРЦИЯ» вы обучаете бота.</i>"
@@ -934,7 +954,6 @@ async def process_single_message(message, user_id, username, text, media_type, f
             parse_mode="HTML"
         )
         print(f"⚠️ Отправлено админу на проверку (уверенность {confidence}%)")
-
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
