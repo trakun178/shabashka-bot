@@ -10,7 +10,7 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
     ContextTypes, CallbackQueryHandler, TypeHandler
 )
-from supabase import create_client  # type: ignore[import-untyped]
+from supabase import create_client  # type: ignore
 from pytz import timezone as pytz_timezone
 
 from knowledge import learn_channel_knowledge, get_channel_knowledge
@@ -22,6 +22,7 @@ from schedule import is_working_hours, notify_schedule_change, MOSCOW_TZ
 
 load_dotenv()
 
+# === ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ ===
 BOT_TOKEN = os.getenv('BOT_TOKEN') or ''
 SUPABASE_URL = os.getenv('SUPABASE_URL') or ''
 SUPABASE_KEY = os.getenv('SUPABASE_KEY') or ''
@@ -62,9 +63,7 @@ PRICE_KEYWORDS = [
 PRICE_QUESTION_KEYWORDS = [
     "сколько стоит разместить", "сколько стоит объявление", "сколько стоит реклама",
     "можно разместить", "как опубликовать", "как добавить объявление",
-    "стоит разместить", "цена размещения", "цена объявления", 'закреп', 'сориентируйте по цене', 'ориентируйте по цене',
-    'сколько будет стоить', 'стоимость публикации', 'цена публикации',
-    'как можно опубликовать', 'можно выложить', 'хочу выложить',
+    "стоит разместить", "цена размещения", "цена объявления"
 ]
 DIALOG_KEYWORDS = ["здравствуйте", "привет", "добрый день", "добрый вечер", "доброе утро", "здравствуй", "ку", "хай", "здаров"]
 
@@ -97,7 +96,6 @@ EMOJI_PATTERN = re.compile(
 META_QUESTION_PATTERNS = [
     r"как\s*(можно\s*)?(опубликовать|разместить|подать|добавить)",
     r"как\s*(мне\s*)?(сделать|создать)\s*объявлени",
-    # ✅ ТОЛЬКО про размещение/пост/рекламу в канале:
     r"(сколько|какая|кака|какой|почем)\w*\s*(стоит|стоимость|цена)\s*.{0,25}(размест|публикац|объявлени|пост|реклам)",
     r"(размест|публикац|объявлени|пост|реклам).{0,30}(стоит|стоимость|цена|сколько)",
     r"стоимость\s*(объявлени|публикаци|размещени)",
@@ -123,16 +121,18 @@ OFFER_WORDS = [
 WORK_LOCK_HOURS = 24
 DELAY_SECONDS = 60
 AUTO_PUBLISH_CONFIDENCE = 85
-HAMMING_MAX = 8  # ✅ НА УРОВНЕ МОДУЛЯ
-FORCE_REVIEW_MEDIA = ('video', 'video_note')  # 🎬 видео/шортс — всегда ручная проверка
+HAMMING_MAX = 8
+FORCE_REVIEW_MEDIA = ('video', 'video_note', 'animation')  # 🎬 всегда ручная проверка
+BAN_CACHE_TTL = 300
 
 album_cache = {}
 ALBUM_CACHE_TTL = 90
 album_review_cache = {}
 single_review_cache = {}
+_ban_cache = {}
 
 
-# === ФИЛЬТРЫ ===
+# === ФИЛЬТРЫ МУСОРА ===
 
 def is_only_emoji(text: str) -> bool:
     if not text or not text.strip():
@@ -152,16 +152,13 @@ def is_short_junk(text: str) -> bool:
 
 
 def is_junk_media(message) -> bool:
+    """Игнор: стикеры — всегда; голосовые без текста."""
     if getattr(message, 'sticker', None):
         return True
     text = (message.text or message.caption or "").strip()
     if text:
         return False
-    if any([
-        getattr(message, 'animation', None),
-        getattr(message, 'video_note', None),
-        getattr(message, 'voice', None),
-    ]):
+    if getattr(message, 'voice', None):
         return True
     return False
 
@@ -285,11 +282,81 @@ def _fmt_thinking(classification: dict, limit: int = 400) -> str:
 
 
 # ============================================================
-# 🧠 ПАМЯТЬ ПОСТА: тот же текст/фото → та же категория (стабильность!)
+# 🚫 БАН-ЛИСТ: кнопки + команды /ban /unban /banlist
+# ============================================================
+
+def is_user_banned(user_id: int) -> bool:
+    """Проверка с кэшем 5 минут, чтобы не дёргать БД на каждое сообщение."""
+    now = time_module.monotonic()
+    cached = _ban_cache.get(user_id)
+    if cached and now - cached[0] < BAN_CACHE_TTL:
+        return cached[1]
+    try:
+        r = supabase.table('banned_users').select('id').eq('user_id', user_id).limit(1).execute()
+        val = bool(r.data)
+    except Exception as e:
+        print(f"❌ Ошибка проверки бана: {e}")
+        val = False
+    _ban_cache[user_id] = (now, val)
+    return val
+
+
+async def ban_user(user_id: int, username: str, admin_id: int, reason: str = "") -> bool:
+    try:
+        supabase.table('banned_users').upsert(
+            {
+                'user_id': user_id,
+                'username': (username or '').lower(),
+                'banned_by': admin_id,
+                'reason': reason
+            },
+            on_conflict='user_id'
+        ).execute()
+        _ban_cache.pop(user_id, None)
+        print(f"🚫 ЗАБАНЕН: @{username or user_id} (id {user_id})")
+        return True
+    except Exception as e:
+        print(f"❌ Ошибка бана: {e}")
+        return False
+
+
+async def unban_user(user_id: int) -> bool:
+    try:
+        supabase.table('banned_users').delete().eq('user_id', user_id).execute()
+        _ban_cache.pop(user_id, None)
+        print(f"✅ РАЗБАНЕН: id {user_id}")
+        return True
+    except Exception as e:
+        print(f"❌ Ошибка разбана: {e}")
+        return False
+
+
+async def _resolve_user_id(context, arg: str) -> tuple:
+    """Находит user_id по @username: сначала Telegram, потом наша БД."""
+    arg = (arg or '').strip().lstrip('@').lower()
+    if not arg:
+        return None, None
+    try:
+        chat = await context.bot.get_chat(f"@{arg}")
+        if chat and chat.id:
+            return chat.id, (chat.username or arg).lower()
+    except Exception:
+        pass
+    for table in ['published_posts', 'moderation_queue']:
+        try:
+            r = supabase.table(table).select('user_id, username').eq('username', arg).limit(1).execute()
+            if r.data:
+                return r.data[0]['user_id'], arg
+        except Exception:
+            continue
+    return None, None
+
+
+# ============================================================
+# 🧠 ПАМЯТЬ ПОСТА
 # ============================================================
 
 async def recall_category(text: str, image_hash: str) -> tuple | None:
-    """Если этот текст или это фото уже публиковались/одобрялись — возвращаем категорию."""
     try:
         if image_hash:
             rows = supabase.table('published_posts').select('post_type')\
@@ -317,7 +384,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
 
     try:
-        # ✅ 1. ДУБЛЬ ФОТО по хешу — для ЛЮБОЙ категории (до всех заглушек)
+        # 1. ДУБЛЬ ФОТО по хешу — для ЛЮБОЙ категории
         if image_hash:
             rows = supabase.table('published_posts').select('image_hash, user_id')\
                 .gte('published_at', today_start.isoformat())\
@@ -326,9 +393,10 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             for r in (rows.data or []):
                 old_hash = r.get('image_hash') or ''
                 if old_hash and hash_distance(image_hash, old_hash) <= HAMMING_MAX:
-                  return (False, "Дубликат фото (тот же образ)")
+                    who = "тем же пользователем" if r.get('user_id') == user_id else "другим пользователем"
+                    return (False, f"Дубликат фото за сегодня ({who})")
 
-        # ✅ 2. Дубль по file_id — для любой категории
+        # 2. Дубль по file_id
         if file_id:
             try:
                 dup = supabase.table('published_posts').select('id')\
@@ -363,7 +431,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             if dup.data:
                 return (False, f"Дубликат по телефону ({category})")
 
-        # 5. ✅ УСИЛЕННО: все посты пользователя за сегодня — нормализация + ИИ
+        # 5. Умные дубли по постам пользователя за сегодня
         try:
             user_posts = supabase.table('published_posts').select('post_text, post_type')\
                 .eq('user_id', user_id)\
@@ -386,7 +454,7 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             if is_dup:
                 return (False, f"ИИ: дубликат ({ai_reason[:60]})")
 
-        # 6. Лимиты по пользователю за сегодня: 1 SERVICE и 1 SEARCH
+        # 6. Лимиты: 1 SERVICE и 1 SEARCH в день на пользователя
         if category in ['SERVICE', 'SEARCH']:
             posts = supabase.table('published_posts').select('id')\
                 .eq('user_id', user_id).eq('post_type', category)\
@@ -523,7 +591,6 @@ async def _route_as_question(message, chat_id, user_id, username, first_name, te
 
 
 def _review_keyboard(cache_key: str, is_album: bool, user_id: int, chat_id: int, msg_id: int) -> InlineKeyboardMarkup:
-    """✅ Карточка модерации + 🎓 КНОПКИ ОБУЧЕНИЯ."""
     prefix_a = "album_approve_" if is_album else "approve_"
     prefix_r = "album_reject_" if is_album else "reject_"
     keyboard = [
@@ -536,13 +603,17 @@ def _review_keyboard(cache_key: str, is_album: bool, user_id: int, chat_id: int,
             InlineKeyboardButton("🎓 Это КОММЕРЦИЯ", callback_data=f"teachC_{cache_key}")
         ],
         [
+            InlineKeyboardButton("🚫 Забанить", callback_data=f"ban_{user_id:x}"),
+            InlineKeyboardButton("✅ Разбанить", callback_data=f"unban_{user_id:x}")
+        ],
+        [
             InlineKeyboardButton("🛠 Беру в работу", callback_data=f"work_{user_id:x}_{chat_id:x}_{msg_id:x}")
         ]
     ]
     return InlineKeyboardMarkup(keyboard)
 
 
-# === ОБРАБОТЧИКИ ===
+# === ОБРАБОТЧИКИ СООБЩЕНИЙ ===
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
@@ -585,6 +656,31 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = user.id
     username = user.username
     first_name = user.first_name or "друг"
+
+    # 🚫 БАН: забаненный пользователь полностью игнорируется
+    if user_id != ADMIN_USER_ID and is_user_banned(user_id):
+     print(f"🚫 [БАН] @{username or user_id} забанен — карточка админу с пометкой")
+    try:
+            fwd = await context.bot.forward_message(
+                chat_id=ADMIN_USER_ID, from_chat_id=chat_id, message_id=message.message_id
+            )
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=(
+                    f"🚫 <b>ЗАБАНЕН!</b> Пост НЕ опубликован и НЕ переслан в канал.\n"
+                    f"Пользователь: @{username or user_id}\n"
+                    f"<i>Карточка прислана только для видимости. Разбан: /unban @{username or ''} или кнопка.</i>"
+                ),
+                reply_to_message_id=fwd.message_id,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Разбанить", callback_data=f"unban_{user_id:x}")]
+                ]),
+                parse_mode="HTML"
+            )
+    except Exception as e:
+            print(f"❌ Ошибка карточки забаненного: {e}")
+    return
+
     text, media_type, file_id = get_message_content(message)
 
     if is_junk_media(message):
@@ -711,6 +807,26 @@ async def handle_album(chat_id, messages, user_id, username, context):
             combined_text += text + "\n"
     print(f"✅ Альбом собран: {len(all_media)} медиа, текст: {len(combined_text)} симв.")
 
+    # 🚫 БАН
+    if user_id != ADMIN_USER_ID and is_user_banned(user_id):
+        print(f"🚫 [БАН] @{username or user_id} забанен — альбом только карточкой админу")
+        try:
+            fwd = await context.bot.forward_message(
+                chat_id=ADMIN_USER_ID, from_chat_id=chat_id, message_id=first_msg.message_id
+            )
+            await context.bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=f"🚫 <b>ЗАБАНЕН!</b> Альбом НЕ опубликован.\nПользователь: @{username or user_id}",
+                reply_to_message_id=fwd.message_id,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Разбанить", callback_data=f"unban_{user_id:x}")]
+                ]),
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            print(f"❌ Ошибка карточки забаненного: {e}")
+        return
+
     active_work = await is_user_in_work(user_id)
     if active_work:
         print(f"⏸️ Пользователь @{username or user_id} взят в работу админом. Пропускаем.")
@@ -720,14 +836,12 @@ async def handle_album(chat_id, messages, user_id, username, context):
         await _route_as_question(first_msg, chat_id, user_id, username, username or "друг", combined_text, context)
         return
 
-    # ✅ ХЕШ первого фото
     image_hash = ""
     if all_media and all_media[0][0] == 'photo':
         image_hash = await compute_image_hash(all_media[0][1], context.bot) or ""
         if image_hash:
             print(f"🔖 Хеш альбома: {image_hash[:16]}...")
 
-    # 🧠 ПАМЯТЬ: тот же альбом уже был
     recalled = await recall_category(combined_text, image_hash)
     if recalled:
         category, src = recalled
@@ -760,12 +874,15 @@ async def handle_album(chat_id, messages, user_id, username, context):
         return
 
     night_mode = not is_working_hours()
-
-    # 🎬 Видео/шортс/GIF в альбоме → только ручная проверка
     has_force_media = any(mt in FORCE_REVIEW_MEDIA for mt, _ in all_media)
     if has_force_media:
         print(f"🎬 В альбоме есть видео/GIF — принудительно на ручную проверку")
-    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE and not has_force_media
+        vision_failed = bool(classification.get('vision_failed')) and any(mt in ('photo', 'video') for mt, _ in all_media)
+    if vision_failed:
+        print(f"⚠️ Vision API упали — альбом не проанализирован, только ручная проверка")
+    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE and not has_force_media and not vision_failed
+    if (vision_failed or has_force_media) and category in ['SERVICE', 'SEARCH']:
+        reason = f"⚠️ Медиа без анализа Vision (API упали) или видео/GIF — только ручная проверка. ИИ: {reason}"
     if has_force_media and category in ['SERVICE', 'SEARCH']:
         reason = f"🎬 Медиа: видео/GIF в альбоме — всегда ручная проверка. ИИ: {reason}"
 
@@ -825,7 +942,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
                     f"{thinking_block}"
                     f"Пользователь: @{username or user_id}\n"
                     f"{'🌙 Ночное время' if night_mode else ''}\n"
-                    f"<i>🎓 Кнопками «Это УСЛУГА / Это КОММЕРЦИЯ» вы обучаете бота.</i>"
+                    f"<i>🎓 Кнопки обучения | 🚫 кнопки бана — ниже.</i>"
                 ),
                 reply_to_message_id=first_admin_msg_id,
                 reply_markup=_review_keyboard(str(first_admin_msg_id), True, user_id, chat_id, first_msg.message_id),
@@ -852,14 +969,12 @@ async def process_single_message(message, user_id, username, text, media_type, f
         await _route_as_question(message, message.chat_id, user_id, username, first_name, text, context)
         return
 
-    # ✅ ХЕШ только для фото
     image_hash = ""
     if media_type == 'photo' and file_id:
         image_hash = await compute_image_hash(file_id, context.bot) or ""
         if image_hash:
             print(f"🔖 Хеш фото: {image_hash[:16]}...")
 
-    # 🧠 ПАМЯТЬ: тот же пост уже был
     recalled = await recall_category(text, image_hash)
     if recalled:
         category, src = recalled
@@ -890,12 +1005,15 @@ async def process_single_message(message, user_id, username, text, media_type, f
         return
 
     night_mode = not is_working_hours()
-
-    # 🎬 Видео/шортс/GIF → только ручная проверка
     force_review = media_type in FORCE_REVIEW_MEDIA
     if force_review:
         print(f"🎬 Видео/шортс/GIF — принудительно на ручную проверку")
-    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE and not force_review
+        vision_failed = bool(classification.get('vision_failed')) and media_type in ('photo', 'video', 'animation', 'video_note')
+    if vision_failed:
+        print(f"⚠️ Vision API упали — фото не проанализировано, только ручная проверка")
+    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE and not force_review and not vision_failed
+    if (vision_failed or force_review) and category in ['SERVICE', 'SEARCH']:
+        reason = f"⚠️ Фото/видео без анализа Vision (API упали) или видео/GIF — только ручная проверка. ИИ: {reason}"
     if force_review and category in ['SERVICE', 'SEARCH']:
         reason = f"🎬 Медиа: видео/шортс/GIF — всегда ручная проверка. ИИ: {reason}"
 
@@ -947,13 +1065,14 @@ async def process_single_message(message, user_id, username, text, media_type, f
                 f"{thinking_block}"
                 f"Пользователь: @{username or user_id}\n"
                 f"{'🌙 Ночное время' if night_mode else ''}\n"
-                f"<i>🎓 Кнопками «Это УСЛУГА / Это КОММЕРЦИЯ» вы обучаете бота.</i>"
+                f"<i>🎓 Кнопки обучения | 🚫 кнопки бана — ниже.</i>"
             ),
             reply_to_message_id=forwarded.message_id,
             reply_markup=_review_keyboard(cache_key, False, user_id, message.chat_id, message.message_id),
             parse_mode="HTML"
         )
         print(f"⚠️ Отправлено админу на проверку (уверенность {confidence}%)")
+
 
 async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -964,7 +1083,7 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if not data:
         return
 
-    # 🎓 ОБУЧЕНИЕ: сохранить пример в training_examples
+    # 🎓 ОБУЧЕНИЕ
     if data.startswith('teachS_') or data.startswith('teachC_'):
         cat = 'SERVICE' if data.startswith('teachS_') else 'COMMERCIAL'
         cache_key = data[len('teachS_'):] if data.startswith('teachS_') else data[len('teachC_'):]
@@ -987,6 +1106,38 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         except Exception as e:
             print(f"❌ Ошибка обучения: {e}")
             await query.answer(f"❌ Ошибка обучения: {e}", show_alert=True)
+        return
+
+    # 🚫 БАН / РАЗБАН с кнопки
+    if data.startswith('unban_') or data.startswith('ban_'):
+        is_ban = data.startswith('ban_')
+        uid = int(data[4:] if is_ban else data[6:], 16)
+        admin_id = query.from_user.id if query.from_user else 0
+        uname = ''
+        for c in single_review_cache.values():
+            if c.get('user_id') == uid:
+                uname = c.get('username') or ''
+                break
+        if not uname:
+            for a in album_review_cache.values():
+                if a.get('user_id') == uid:
+                    uname = a.get('username') or ''
+                    break
+        if is_ban:
+            ok = await ban_user(uid, uname, admin_id, "Кнопка на карточке модерации")
+            msg = f"🚫 Забанен: @{uname or uid}. Бот больше не публикует и не пересылает его посты." if ok else "❌ Ошибка бана"
+        else:
+            ok = await unban_user(uid)
+            msg = f"✅ Разбанен: @{uname or uid}. Посты снова обрабатываются." if ok else "❌ Ошибка разбана"
+        await query.answer(msg, show_alert=True)
+        try:
+            base = (query.message.text if query.message else "") or ""
+            mark = ("\n🚫 <b>Пользователь ЗАБАНЕН</b> — его посты приходят только такими карточками."
+                    if is_ban else
+                    "\n✅ <b>Пользователь РАЗБАНЕН</b> — посты снова обрабатываются.")
+            await query.edit_message_text(base + mark, parse_mode="HTML")
+        except Exception:
+            pass
         return
 
     if data.startswith('album_approve_'):
@@ -1130,9 +1281,22 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
     sender_user = getattr(forward_origin, 'sender_user', None)
     if not sender_user:
         return
+     # ✅ Прямые публикации АДМИНА никогда не удаляются
+    if sender_user.id == ADMIN_USER_ID:
+        return
 
     user_id = sender_user.id
     username = sender_user.username
+
+    # 🚫 БАН: пост забаненного удаляется из канала
+    if is_user_banned(user_id):
+        try:
+            await message.delete()
+            print(f"🚫 [БАН] Пост забаненного @{username or user_id} удалён из канала")
+        except Exception as e:
+            print(f"⚠️ Не удалось удалить пост забаненного: {e}")
+        return
+
     text, media_type, file_id = get_message_content(message)
     if not text and not file_id:
         return
@@ -1178,6 +1342,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/learn — обновить базу знаний канала\n"
         "/stats — статистика\n"
         "/queue — объявления, взятые в работу\n"
+        "/ban @username — забанить подписчика\n"
+        "/unban @username — разбанить\n"
+        "/banlist — список забаненных\n"
         "/help — помощь",
         parse_mode="HTML"
     )
@@ -1191,6 +1358,62 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("🤖 Начинаю изучение канала и правил (это займёт ~20 секунд)...")
     knowledge = await learn_channel_knowledge(context.bot, SOURCE_CHAT_ID)
     await msg.edit_text(f"✅ <b>База знаний обновлена!</b>\n\n<i>{knowledge[:800]}...</i>", parse_mode="HTML")
+
+
+async def ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not update.message:
+        return
+    arg = (context.args or [''])[0]
+    user_id, username = await _resolve_user_id(context, arg)
+    if not user_id:
+        await update.message.reply_text(f"❌ Не нашёл пользователя {arg}. Формат: /ban @username")
+        return
+    ok = await ban_user(user_id, username or '', update.effective_user.id, f"Команда /ban {arg}")
+    await update.message.reply_text(
+        f"🚫 <b>Забанен!</b>\nПользователь: @{username or user_id} (id {user_id})\n"
+        f"Бот больше НЕ публикует его посты в канал и НЕ пересылает их куда-либо."
+        if ok else "❌ Ошибка бана",
+        parse_mode="HTML"
+    )
+
+
+async def unban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not update.message:
+        return
+    arg = (context.args or [''])[0]
+    user_id, username = await _resolve_user_id(context, arg)
+    if not user_id:
+        await update.message.reply_text(f"❌ Не нашёл пользователя {arg}. Формат: /unban @username")
+        return
+    ok = await unban_user(user_id)
+    await update.message.reply_text(
+        f"✅ <b>Разбанен!</b>\nПользователь: @{username or user_id} (id {user_id})\nПосты снова обрабатываются."
+        if ok else "❌ Ошибка разбана",
+        parse_mode="HTML"
+    )
+
+
+async def banlist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not update.message:
+        return
+    try:
+        r = supabase.table('banned_users').select('user_id, username, reason, created_at')\
+            .order('created_at', desc=True).limit(50).execute()
+        if not r.data:
+            await update.message.reply_text("📭 Бан-лист пуст.")
+            return
+        text = "🚫 <b>Забаненные подписчики:</b>\n\n"
+        for item in r.data:
+            text += f"• @{item.get('username') or item['user_id']} (id {item['user_id']})\n  <i>{(item.get('reason') or '')[:60]}</i>\n\n"
+        await update.message.reply_text(text, parse_mode="HTML")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Ошибка: {e}")
 
 
 async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1233,11 +1456,13 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         in_progress = supabase.table('moderation_queue').select('id', count='exact')\
             .eq('status', 'in_progress')\
             .gt('expires_at', now_msk.isoformat()).execute()
+        banned = supabase.table('banned_users').select('id', count='exact').execute()
         await update.message.reply_text(
             f"📊 <b>Статистика:</b>\n\n"
             f"Всего постов: {getattr(total, 'count', 0) or 0}\n"
             f"Сегодня: {getattr(today_posts, 'count', 0) or 0}\n"
-            f"Взято в работу: {getattr(in_progress, 'count', 0) or 0}",
+            f"Взято в работу: {getattr(in_progress, 'count', 0) or 0}\n"
+            f"В бане: {getattr(banned, 'count', 0) or 0}",
             parse_mode="HTML"
         )
     except Exception as e:
@@ -1264,10 +1489,13 @@ def main():
     application.add_handler(CommandHandler("learn", learn_command))
     application.add_handler(CommandHandler("stats", stats_command))
     application.add_handler(CommandHandler("queue", queue_command))
+    application.add_handler(CommandHandler("ban", ban_command))
+    application.add_handler(CommandHandler("unban", unban_command))
+    application.add_handler(CommandHandler("banlist", banlist_command))
 
     application.add_handler(CallbackQueryHandler(
         admin_review_callback,
-        pattern=r"^(approve|reject|work|album_approve|album_reject|teachS|teachC)_.+$"
+        pattern=r"^(approve|reject|work|album_approve|album_reject|teachS|teachC|ban|unban)_.+$"
     ))
     application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
     application.add_handler(TypeHandler(Update, handle_channel_post))

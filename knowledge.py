@@ -1,10 +1,14 @@
 import os
 import time
 from datetime import datetime, timedelta
-from supabase import create_client
+from supabase import create_client  # type: ignore
 from groq import Groq
 
-supabase = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
+# ✅ or "" убирает предупреждение "str | None нельзя присвоить str"
+supabase = create_client(
+    os.getenv("SUPABASE_URL") or "",
+    os.getenv("SUPABASE_KEY") or ""
+)
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
 # ============================================================
@@ -56,7 +60,7 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
     """
     raw_info = ""
 
-    # 1+2. ✅ Описание и закреп — одним вызовом get_chat (было два)
+    # 1+2. ✅ Описание и закреп — ОДНИМ вызовом get_chat (было два)
     try:
         chat = await bot.get_chat(chat_id)
         if chat.description:
