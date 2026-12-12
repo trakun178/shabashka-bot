@@ -326,20 +326,36 @@ async def unban_user(user_id: int) -> bool:
 
 
 async def _resolve_user_id(context, arg: str) -> tuple:
-    arg = (arg or '').strip().lstrip('@').lower()
+    """Находит пользователя: по числовому ID или по @username."""
+    arg = (arg or '').strip()
     if not arg:
         return None, None
+
+    # ✅ 1) ЧИСЛОВОЙ ID: /ban 6985895957
+    if arg.lstrip('@').isdigit():
+        user_id = int(arg.lstrip('@'))
+        username = ''
+        try:
+            chat = await context.bot.get_chat(user_id)
+            username = (chat.username or '').lower()
+        except Exception:
+            pass  # ✅ ID валиден, даже если Telegram не дал профиль (privacy/блок)
+        print(f"🔎 Разбан/бан по ID: {user_id} (@{username or 'без ника'})")
+        return user_id, username
+
+    # 2) @username: сначала Telegram, потом наша БД
+    name = arg.lstrip('@').lower()
     try:
-        chat = await context.bot.get_chat(f"@{arg}")
+        chat = await context.bot.get_chat(f"@{name}")
         if chat and chat.id:
-            return chat.id, (chat.username or arg).lower()
+            return chat.id, (chat.username or name).lower()
     except Exception:
         pass
     for table in ['published_posts', 'moderation_queue']:
         try:
-            r = supabase.table(table).select('user_id, username').eq('username', arg).limit(1).execute()
+            r = supabase.table(table).select('user_id, username').eq('username', name).limit(1).execute()
             if r.data:
-                return r.data[0]['user_id'], arg
+                return r.data[0]['user_id'], name
         except Exception:
             continue
     return None, None
@@ -1344,7 +1360,7 @@ async def ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     arg = (context.args or [''])[0]
     user_id, username = await _resolve_user_id(context, arg)
     if not user_id:
-        await update.message.reply_text(f"❌ Не нашёл пользователя {arg}. Формат: /ban @username")
+        await update.message.reply_text(f"❌ Не нашёл пользователя {arg}. Формат: /ban @username или /ban 6985895957")
         return
     ok = await ban_user(user_id, username or '', update.effective_user.id, f"Команда /ban {arg}")
     await update.message.reply_text(
@@ -1363,7 +1379,7 @@ async def unban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     arg = (context.args or [''])[0]
     user_id, username = await _resolve_user_id(context, arg)
     if not user_id:
-        await update.message.reply_text(f"❌ Не нашёл пользователя {arg}. Формат: /unban @username")
+        await update.message.reply_text(f"❌ Не нашёл пользователя {arg}. Формат: /unban @username или /unban 6985895957")
         return
     ok = await unban_user(user_id)
     await update.message.reply_text(
@@ -1455,8 +1471,8 @@ async def post_init(application):
             ("learn", "Обновить базу знаний канала"),
             ("stats", "Статистика"),
             ("queue", "Объявления, взятые в работу"),
-            ("ban", "Забанить: /ban @username"),
-            ("unban", "Разбанить: /unban @username"),
+            ("ban", "Забанить: /ban @username или /ban ID"),
+            ("unban", "Разбанить: /unban @username или /unban ID"),
             ("banlist", "Список забаненных"),
             ("help", "Помощь"),
         ])
