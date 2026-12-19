@@ -656,7 +656,6 @@ async def _classify_image(message_text: str, images: list, chat_id: int, bot=Non
 
 
 async def classify_message(message_text: str, chat_id: int, bot=None, file_id: str | None = None) -> dict:
-    vision_failed = False
     """Порядок: ссылки → коммерция → быстрые услуги → Vision → Groq текст."""
     links = _check_links(message_text)
     if links:
@@ -696,7 +695,6 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
     return res
 
 async def classify_album(combined_text: str, messages: list, chat_id: int, bot) -> dict:
-    vision_failed = False
     """Классификация альбома: те же проверки + 1 фото через Vision."""
     links = _check_links(combined_text)
     if links:

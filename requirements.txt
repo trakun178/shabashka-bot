@@ -2,7 +2,7 @@
 python-telegram-bot[webhooks,job-queue]==21.3
 
 # === База данных ===
-supabase==2.4.3
+supabase>=2.50.0
 
 # === Config ===
 python-dotenv==1.0.1
