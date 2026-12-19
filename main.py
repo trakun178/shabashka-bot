@@ -644,6 +644,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     username = user.username
     first_name = user.first_name or "друг"
 
+     # 🌙 Ночной режим: с 23:46 до 07:07 бот молчит
+    if not is_working_hours():
+        print(f"🌙 [НОЧЬ] Сообщение в нерабочее время — игнорируется")
+        return
+
     # 🚫 БАН: карточка админу с пометкой, в канал НЕ публикуется
     if user_id != ADMIN_USER_ID and is_user_banned(user_id):
         print(f"🚫 [БАН] @{username or user_id} забанен — карточка админу с пометкой")
@@ -778,6 +783,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_album(chat_id, messages, user_id, username, context):
     if not messages:
+        return
+        # 🌙 Ночной режим
+    if not is_working_hours():
+        print(f"🌙 [НОЧЬ] Альбом в нерабочее время — игнорируется")
         return
 
     print(f"📦 Обработка альбома: {len(messages)} медиа")
@@ -1245,6 +1254,10 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     if message.chat_id == TARGET_CHANNEL_ID:
         return
+        # 🌙 Ночной режим: не удаляем и не обрабатываем ночные посты
+    if not is_working_hours():
+        print(f"🌙 [НОЧЬ] Сообщение в нерабочее время — игнорируется")
+        return
     forward_origin = getattr(message, 'forward_origin', None)
     if not forward_origin:
         return
@@ -1475,7 +1488,7 @@ async def cleanup_job(context):
 
 
 def main():
-    application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    application = Application.builder().token(BOT_TOKEN).post_init(post_init).concurrent_updates(True).build()
 
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("learn", learn_command))
@@ -1493,13 +1506,15 @@ def main():
     application.add_handler(TypeHandler(Update, handle_channel_post))
 
     if application.job_queue:
+        # 07:07 — бот просыпается
         application.job_queue.run_daily(
             lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, True),
-            time=dt_time(hour=4, minute=7)
+            time=dt_time(hour=7, minute=7)
         )
+        # 23:46 — бот уходит спать
         application.job_queue.run_daily(
             lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
-            time=dt_time(hour=20, minute=46)
+            time=dt_time(hour=23, minute=46)
         )
         application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
 
@@ -1510,8 +1525,15 @@ def main():
     print(f"⏱ Задержка: {DELAY_SECONDS} сек | 🎯 Порог: {AUTO_PUBLISH_CONFIDENCE}%")
 
     application.run_webhook(
-        listen="0.0.0.0", port=PORT, url_path=BOT_TOKEN,
-        webhook_url=f"{URL}/{BOT_TOKEN}"
+        listen="0.0.0.0",
+        port=PORT,
+        url_path=BOT_TOKEN,
+        webhook_url=f"{URL}/{BOT_TOKEN}",
+        allowed_updates=[
+            "message", "edited_message",
+            "channel_post", "edited_channel_post",
+            "callback_query"
+        ],
     )
 
 
