@@ -672,7 +672,6 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
     if quick:
         print(f"⚡ {quick['reason']}")
         return quick
-    vision_failed = False
     
 
     if file_id and bot:
