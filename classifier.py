@@ -4,11 +4,13 @@ import json
 import base64
 import io
 import asyncio
+import time as time_module
 import httpx
 from PIL import Image
 from groq import Groq
 from supabase import create_client  # type: ignore[import-untyped]
 from knowledge import get_channel_knowledge
+from typing import Any
 
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 supabase = create_client(
@@ -124,8 +126,29 @@ HAMMING_MAX = 8
 _TRAIN_CACHE = {"text": ""}
 
 
+_TRAIN_CACHE: dict[str, Any] = {"ts": 0.0, "text": ""}
+_TRAIN_TTL = 600  # 10 минут
+
+
 def fetch_training_examples(limit: int = 8) -> str:
-    """БЕЗ сети: отдаёт кэш (обновляется refresh_training_examples)."""
+    """Примеры обучения с кэшем 10 мин: БД дёргаем редко, а не на каждый пост."""
+    now = time_module.monotonic()
+    if (now - _TRAIN_CACHE["ts"]) < _TRAIN_TTL:
+        return _TRAIN_CACHE["text"]
+    try:
+        rows = supabase.table("training_examples").select("example_text, category")\
+            .order("created_at", desc=True).limit(limit).execute()
+        if rows.data:
+            lines = [
+                f'- "{(r.get("example_text") or "")[:100].replace(chr(10), " ")}" → {r["category"]}'
+                for r in rows.data
+            ]
+            _TRAIN_CACHE["text"] = "\n".join(lines)
+        else:
+            _TRAIN_CACHE["text"] = ""
+        _TRAIN_CACHE["ts"] = now
+    except Exception as e:
+        print(f"⚠️ Не удалось получить примеры обучения: {e}")
     return _TRAIN_CACHE["text"]
 
 

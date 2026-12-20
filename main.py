@@ -1,5 +1,6 @@
 import os
 import re
+import httpx
 import html as html_lib
 import asyncio
 import time as time_module
@@ -51,6 +52,13 @@ if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID])
     raise ValueError("❌ Не все переменные окружения установлены! Проверьте .env")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+# ✅ Жёсткий таймаут ВСЕХ запросов Supabase: зависшее соединение больше не убьёт бота
+try:
+    import httpx as _httpx
+    supabase.postgrest.session.timeout = _httpx.Timeout(15.0)
+    print("✅ Таймаут Supabase-запросов: 15 сек")
+except Exception as e:
+    print(f"⚠️ Не удалось поставить таймаут postgrest: {e}")
 MSK = pytz_timezone('Europe/Moscow')
 
 
@@ -1113,6 +1121,8 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 'example_text': (example_text or '[фото без текста]')[:500],
                 'admin_id': query.from_user.id if query.from_user else 0,
             }).execute())
+            import classifier as _clf
+            _clf._TRAIN_CACHE["ts"] = 0.0
             await refresh_training_examples()
             print(f"🎓 Обучение: пример сохранён как {cat}")
             await query.answer(f"🎓 Запомнил: это {cat}. Примеры попадают в промпт ИИ.", show_alert=True)
@@ -1533,6 +1543,15 @@ async def cleanup_job(context):
     cleanup_stale_albums()
     print("🧹 Почасовая очистка: завершено")
 
+async def keep_alive_job(context):
+    """Пинг собственного публичного URL: не даёт Render усыпить инстанс."""
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(f"{URL}/keepalive")
+        print(f"🔄 Keep-alive ping: HTTP {r.status_code} (404 — это норма, главное трафик)")
+    except Exception as e:
+        print(f"⚠️ Keep-alive ping: {e}")    
+
 
 async def heartbeat_job(context):
     print(f"💓 Сердцебиение: бот жив, event loop свободен ({datetime.now(MSK).strftime('%d %H:%M:%S')})")
@@ -1582,6 +1601,8 @@ def main():
         application.job_queue.run_repeating(heartbeat_job, interval=300, first=60)
         # Обновление кэша примеров обучения каждые 10 минут
         application.job_queue.run_repeating(train_refresh_job, interval=600, first=15)
+        # Пинг каждые 5 минут — инстанс Render не засыпает
+        application.job_queue.run_repeating(keep_alive_job, interval=300, first=120)
 
     print("✅ Бот готов к работе. Запускаю webhook...")
     print(f"📥 SOURCE_CHAT_ID (группа): {SOURCE_CHAT_ID}")
