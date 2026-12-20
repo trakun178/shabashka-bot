@@ -1,6 +1,7 @@
 import os
 import time
-from datetime import datetime, timedelta
+import asyncio
+from datetime import datetime, timedelta, timezone
 from supabase import create_client  # type: ignore
 from groq import Groq
 
@@ -26,6 +27,41 @@ GROQ_MODELS = [
 # Кэш базы знаний в памяти (10 минут), чтобы не дёргать БД на каждую классификацию
 _knowledge_cache = {}
 KNOWLEDGE_TTL = 600
+
+
+# ============================================================
+# 🔌 СИНХРОННЫЕ ОБЁРТКИ ДЛЯ SUPABASE (вызываются через asyncio.to_thread,
+# чтобы не блокировать event loop бота)
+# ============================================================
+
+def _db_fetch_history(chat_id: int, since_iso: str) -> list:
+    result = supabase.table("message_history") \
+        .select("text") \
+        .eq("chat_id", chat_id) \
+        .gte("created_at", since_iso) \
+        .order("created_at", desc=True) \
+        .limit(100) \
+        .execute()
+    return result.data or []
+
+
+def _db_save_knowledge(chat_id: int, content: str) -> None:
+    supabase.table("channel_knowledge").insert({
+        "chat_id": chat_id,
+        "content": content
+    }).execute()
+
+
+def _db_load_knowledge(chat_id: int) -> str | None:
+    result = supabase.table("channel_knowledge") \
+        .select("content") \
+        .eq("chat_id", chat_id) \
+        .order("created_at", desc=True) \
+        .limit(1) \
+        .execute()
+    if result.data:
+        return result.data[0]["content"]
+    return None
 
 
 def _groq_summary(prompt: str) -> str | None:
@@ -60,7 +96,7 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
     """
     raw_info = ""
 
-    # 1+2. ✅ Описание и закреп — ОДНИМ вызовом get_chat (было два)
+    # 1+2. ✅ Описание и закреп — ОДНИМ вызовом get_chat
     try:
         chat = await bot.get_chat(chat_id)
         if chat.description:
@@ -70,21 +106,14 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
     except Exception as e:
         print(f"Не удалось получить информацию о чате: {e}")
 
-    # 3. История сообщений за последние 3 дня из нашей БД
-    # Используем правильный формат даты для Supabase (UTC)
-    three_days_ago = (datetime.utcnow() - timedelta(days=3)).isoformat() + "Z"
+    # 3. История сообщений за последние 3 дня из нашей БД (UTC)
+    three_days_ago = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
     try:
-        history = supabase.table("message_history") \
-            .select("text") \
-            .eq("chat_id", chat_id) \
-            .gte("created_at", three_days_ago) \
-            .order("created_at", desc=True) \
-            .limit(100) \
-            .execute()
-
-        if history.data:
-            texts = "\n".join([h["text"] for h in history.data if h.get("text")])
-            raw_info += f"Примеры недавних сообщений:\n{texts}\n"
+        history = await asyncio.to_thread(_db_fetch_history, chat_id, three_days_ago)
+        if history:
+            texts = "\n".join([h["text"] for h in history if h.get("text")])
+            if texts:
+                raw_info += f"Примеры недавних сообщений:\n{texts}\n"
     except Exception as e:
         print(f"Не удалось получить историю сообщений: {e}")
 
@@ -104,17 +133,14 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
 Ответь только сжатой сводкой, без лишних слов.
 """
 
-    summary = _groq_summary(summary_prompt)
+    summary = await asyncio.to_thread(_groq_summary, summary_prompt)
     if not summary:
         print("⚠️ ИИ недоступен — сохраняю сырую информацию (fallback)")
         summary = raw_info[:1000]
 
     # Сохраняем в БД и обновляем кэш
     try:
-        supabase.table("channel_knowledge").insert({
-            "chat_id": chat_id,
-            "content": summary
-        }).execute()
+        await asyncio.to_thread(_db_save_knowledge, chat_id, summary)
         _knowledge_cache[chat_id] = (time.time(), summary)
         print("✅ База знаний сохранена в БД")
     except Exception as e:
@@ -130,16 +156,10 @@ async def get_channel_knowledge(chat_id: int) -> str:
     if cached and (time.time() - cached[0]) < KNOWLEDGE_TTL:
         return cached[1]
 
-    # Потом в БД
+    # Потом в БД (в отдельном потоке, чтобы не блокировать бота)
     try:
-        result = supabase.table("channel_knowledge") \
-            .select("content") \
-            .eq("chat_id", chat_id) \
-            .order("created_at", desc=True) \
-            .limit(1) \
-            .execute()
-        if result.data:
-            content = result.data[0]["content"]
+        content = await asyncio.to_thread(_db_load_knowledge, chat_id)
+        if content:
             _knowledge_cache[chat_id] = (time.time(), content)
             return content
     except Exception as e:

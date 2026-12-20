@@ -62,7 +62,7 @@ COMMERCIAL_PHRASES = [
     "размещу рекламу", "распространю рекламу", "помогу с рекламой",
     "настрою рекламу", "таргетированная реклама", "продвижение в соцсетях",
     "продвижение в социальных", "сделаю продвижение", "продвижение товаров",
-    "реклама вашего товара", "реклама вашего канала"
+    "реклама вашего товара", "реклама вашего канала",
     "пассажирские перевозки", "перевозка людей", "подвезу людей",
     "авто напрокат", "аренда авто", "прокат авто",
     "ритуальные услуги", "наращивание ресниц", "коррекция бровей",
@@ -696,6 +696,7 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
     return res
 
 async def classify_album(combined_text: str, messages: list, chat_id: int, bot) -> dict:
+    vision_failed = False
     """Классификация альбома: те же проверки + 1 фото через Vision."""
     links = _check_links(combined_text)
     if links:
@@ -711,8 +712,7 @@ async def classify_album(combined_text: str, messages: list, chat_id: int, bot) 
     if quick:
         print(f"⚡ (альбом) {quick['reason']}")
         return quick
-
-        vision_failed = False
+    
     if bot:
         for msg in messages:
             photo = getattr(msg, 'photo', None)
