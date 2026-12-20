@@ -1457,6 +1457,25 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text(f"❌ Ошибка: {e}")
 
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not update.message:
+        return
+    await update.message.reply_text(
+        "🤖 <b>Бот-админ Шабашка DNR</b>\n\n"
+        "<b>Команды:</b>\n"
+        "/learn — обновить базу знаний канала\n"
+        "/stats — статистика (всего / сегодня / в работе / в бане)\n"
+        "/queue — объявления, взятые в работу\n"
+        "/ban @username или /ban ID — забанить\n"
+        "/unban @username или /unban ID — разбанить\n"
+        "/banlist — список забаненных\n"
+        "/help — эта справка\n\n"
+        "<b>Кнопки карточек:</b> ✅ Опубликовать / ❌ Отклонить / "
+        "🎓 Обучение (УСЛУГА/КОММЕРЦИЯ) / 🚫 Забанить / 🛠 Беру в работу",
+        parse_mode="HTML"
+    )
 
 # === ЗАПУСК ===
 
@@ -1497,6 +1516,7 @@ def main():
     application.add_handler(CommandHandler("ban", ban_command))
     application.add_handler(CommandHandler("unban", unban_command))
     application.add_handler(CommandHandler("banlist", banlist_command))
+    application.add_handler(CommandHandler("help", help_command))
 
     application.add_handler(CallbackQueryHandler(
         admin_review_callback,
