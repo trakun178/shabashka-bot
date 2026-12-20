@@ -3,6 +3,7 @@ import re
 import html as html_lib
 import asyncio
 import time as time_module
+import sys
 from datetime import datetime, date, timedelta, time as dt_time
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -16,13 +17,13 @@ from pytz import timezone as pytz_timezone
 from knowledge import learn_channel_knowledge, get_channel_knowledge
 from classifier import (
     classify_message, classify_album, is_duplicate_by_ai,
-    compute_image_hash, hash_distance
+    compute_image_hash, hash_distance, refresh_training_examples
 )
 from schedule import is_working_hours, notify_schedule_change, MOSCOW_TZ
 
 load_dotenv()
 
-import sys
+# ✅ Читаемый лог: stdout и stderr без буферизации
 try:
     sys.stdout.reconfigure(line_buffering=True)   # type: ignore
     sys.stderr.reconfigure(line_buffering=True)   # type: ignore
@@ -51,6 +52,16 @@ if not all([BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, GROQ_API_KEY, ADMIN_USER_ID])
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 MSK = pytz_timezone('Europe/Moscow')
+
+
+# ============================================================
+# 🔌 ОБЁРТКА ДЛЯ SUPABASE: синхронный вызов в отдельном потоке
+# ============================================================
+
+async def db(call):
+    """Синхронный вызов Supabase в отдельном потоке: зависание не блокирует бота."""
+    return await asyncio.to_thread(call)
+
 
 PHONE_PATTERN = re.compile(r'(\+\d[\d\s\-\(\)]{6,17}\d|\b8[\d\s\-\(\)]{9,15}\d)')
 
@@ -129,7 +140,7 @@ WORK_LOCK_HOURS = 24
 DELAY_SECONDS = 60
 AUTO_PUBLISH_CONFIDENCE = 85
 HAMMING_MAX = 8
-FORCE_REVIEW_MEDIA = ('video', 'video_note', 'animation')
+FORCE_REVIEW_MEDIA = ('video', 'video_note', 'animation')  # 🎬 всегда ручная проверка
 BAN_CACHE_TTL = 300
 
 album_cache = {}
@@ -188,7 +199,7 @@ def is_question_without_offer(text: str) -> bool:
         return False
     if PHONE_PATTERN.search(t):
         return False
-    lower = text.lower()
+    lower = t.lower()
     if any(w in lower for w in OFFER_WORDS):
         return False
     place_words = ["размест", "опублик", "публикац", "реклам", "объявлени", "пост в", "в канал"]
@@ -292,13 +303,13 @@ def _fmt_thinking(classification: dict, limit: int = 400) -> str:
 # 🚫 БАН-ЛИСТ
 # ============================================================
 
-def is_user_banned(user_id: int) -> bool:
+async def is_user_banned(user_id: int) -> bool:
     now = time_module.monotonic()
     cached = _ban_cache.get(user_id)
     if cached and now - cached[0] < BAN_CACHE_TTL:
         return cached[1]
     try:
-        r = supabase.table('banned_users').select('id').eq('user_id', user_id).limit(1).execute()
+        r = await db(lambda: supabase.table('banned_users').select('id').eq('user_id', user_id).limit(1).execute())
         val = bool(r.data)
     except Exception as e:
         print(f"❌ Ошибка проверки бана: {e}")
@@ -309,10 +320,10 @@ def is_user_banned(user_id: int) -> bool:
 
 async def ban_user(user_id: int, username: str, admin_id: int, reason: str = "") -> bool:
     try:
-        supabase.table('banned_users').upsert(
+        await db(lambda: supabase.table('banned_users').upsert(
             {'user_id': user_id, 'username': (username or '').lower(), 'banned_by': admin_id, 'reason': reason},
             on_conflict='user_id'
-        ).execute()
+        ).execute())
         _ban_cache.pop(user_id, None)
         print(f"🚫 ЗАБАНЕН: @{username or user_id} (id {user_id})")
         return True
@@ -323,7 +334,7 @@ async def ban_user(user_id: int, username: str, admin_id: int, reason: str = "")
 
 async def unban_user(user_id: int) -> bool:
     try:
-        supabase.table('banned_users').delete().eq('user_id', user_id).execute()
+        await db(lambda: supabase.table('banned_users').delete().eq('user_id', user_id).execute())
         _ban_cache.pop(user_id, None)
         print(f"✅ РАЗБАНЕН: id {user_id}")
         return True
@@ -336,15 +347,23 @@ async def _resolve_user_id(context, arg: str) -> tuple:
     arg = (arg or '').strip().lstrip('@').lower()
     if not arg:
         return None, None
+    # Сначала пробуем через Telegram API
     try:
         chat = await context.bot.get_chat(f"@{arg}")
         if chat and chat.id:
             return chat.id, (chat.username or arg).lower()
     except Exception:
         pass
+    # Пробуем ID как число
+    try:
+        num = int(arg)
+        return num, arg
+    except Exception:
+        pass
+    # Ищем в БД по username
     for table in ['published_posts', 'moderation_queue']:
         try:
-            r = supabase.table(table).select('user_id, username').eq('username', arg).limit(1).execute()
+            r = await db(lambda t=table: supabase.table(t).select('user_id, username').eq('username', arg).limit(1).execute())
             if r.data:
                 return r.data[0]['user_id'], arg
         except Exception:
@@ -359,17 +378,17 @@ async def _resolve_user_id(context, arg: str) -> tuple:
 async def recall_category(text: str, image_hash: str) -> tuple | None:
     try:
         if image_hash:
-            rows = supabase.table('published_posts').select('post_type')\
-                .eq('image_hash', image_hash)\
-                .in_('post_type', ['SERVICE', 'SEARCH', 'COMMERCIAL'])\
-                .order('published_at', desc=True).limit(1).execute()
+            rows = await db(lambda: supabase.table('published_posts').select('post_type')
+                            .eq('image_hash', image_hash)
+                            .in_('post_type', ['SERVICE', 'SEARCH', 'COMMERCIAL'])
+                            .order('published_at', desc=True).limit(1).execute())
             if rows.data:
                 return (rows.data[0]['post_type'], 'фото')
         if text and len(text.strip()) > 10:
-            rows = supabase.table('published_posts').select('post_type')\
-                .eq('post_text', text)\
-                .in_('post_type', ['SERVICE', 'SEARCH', 'COMMERCIAL'])\
-                .order('published_at', desc=True).limit(1).execute()
+            rows = await db(lambda: supabase.table('published_posts').select('post_type')
+                            .eq('post_text', text)
+                            .in_('post_type', ['SERVICE', 'SEARCH', 'COMMERCIAL'])
+                            .order('published_at', desc=True).limit(1).execute())
             if rows.data:
                 return (rows.data[0]['post_type'], 'текст')
     except Exception as e:
@@ -384,23 +403,23 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
     today_start = MSK.localize(datetime.combine(today_msk, datetime.min.time()))
 
     try:
+        # 1. ДУБЛЬ ФОТО по хешу — для ЛЮБОЙ категории
         if image_hash:
-            rows = supabase.table('published_posts').select('image_hash, user_id')\
-                .gte('published_at', today_start.isoformat())\
-                .not_.is_('image_hash', 'null')\
-                .execute()
+            rows = await db(lambda: supabase.table('published_posts').select('image_hash, user_id')
+                            .gte('published_at', today_start.isoformat())
+                            .not_.is_('image_hash', 'null').execute())
             for r in (rows.data or []):
                 old_hash = r.get('image_hash') or ''
                 if old_hash and hash_distance(image_hash, old_hash) <= HAMMING_MAX:
                     who = "тем же пользователем" if r.get('user_id') == user_id else "другим пользователем"
                     return (False, f"Дубликат фото за сегодня ({who})")
 
+        # 2. Дубль по file_id
         if file_id:
             try:
-                dup = supabase.table('published_posts').select('id')\
-                    .eq('file_id', file_id)\
-                    .gte('published_at', today_start.isoformat())\
-                    .execute()
+                dup = await db(lambda: supabase.table('published_posts').select('id')
+                               .eq('file_id', file_id)
+                               .gte('published_at', today_start.isoformat()).execute())
                 if dup.data:
                     return (False, "Дубликат по медиафайлу")
             except Exception:
@@ -409,32 +428,32 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
         if category not in ['SERVICE', 'SEARCH']:
             return (True, "OK")
 
+        # 3. Точный дубль текста
         if text and len(text.strip()) > 10:
-            dup = supabase.table('published_posts').select('id')\
-                .eq('post_text', text)\
-                .gte('published_at', today_start.isoformat())\
-                .lte('published_at', now_msk.isoformat())\
-                .execute()
+            dup = await db(lambda: supabase.table('published_posts').select('id')
+                           .eq('post_text', text)
+                           .gte('published_at', today_start.isoformat())
+                           .lte('published_at', now_msk.isoformat()).execute())
             if dup.data:
                 return (False, "Дубликат текста (уже было сегодня)")
 
+        # 4. Дубль по телефону
         if phone:
-            dup = supabase.table('published_posts').select('id')\
-                .eq('phone', phone).eq('post_type', category)\
-                .gte('published_at', today_start.isoformat())\
-                .lte('published_at', now_msk.isoformat())\
-                .execute()
+            dup = await db(lambda: supabase.table('published_posts').select('id')
+                           .eq('phone', phone).eq('post_type', category)
+                           .gte('published_at', today_start.isoformat())
+                           .lte('published_at', now_msk.isoformat()).execute())
             if dup.data:
                 return (False, f"Дубликат по телефону ({category})")
 
+        # 5. Умные дубли по постам пользователя за сегодня
         try:
-            user_posts = supabase.table('published_posts').select('post_text, post_type')\
-                .eq('user_id', user_id)\
-                .in_('post_type', ['SERVICE', 'SEARCH'])\
-                .gte('published_at', today_start.isoformat())\
-                .lte('published_at', now_msk.isoformat())\
-                .limit(20)\
-                .execute()
+            user_posts = await db(lambda: supabase.table('published_posts').select('post_text, post_type')
+                                  .eq('user_id', user_id)
+                                  .in_('post_type', ['SERVICE', 'SEARCH'])
+                                  .gte('published_at', today_start.isoformat())
+                                  .lte('published_at', now_msk.isoformat())
+                                  .limit(20).execute())
             old_texts = [p['post_text'] for p in (user_posts.data or []) if p.get('post_text')]
         except Exception:
             old_texts = []
@@ -449,12 +468,12 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
             if is_dup:
                 return (False, f"ИИ: дубликат ({ai_reason[:60]})")
 
+        # 6. Лимиты: 1 SERVICE и 1 SEARCH в день на пользователя
         if category in ['SERVICE', 'SEARCH']:
-            posts = supabase.table('published_posts').select('id')\
-                .eq('user_id', user_id).eq('post_type', category)\
-                .gte('published_at', today_start.isoformat())\
-                .lte('published_at', now_msk.isoformat())\
-                .execute()
+            posts = await db(lambda: supabase.table('published_posts').select('id')
+                             .eq('user_id', user_id).eq('post_type', category)
+                             .gte('published_at', today_start.isoformat())
+                             .lte('published_at', now_msk.isoformat()).execute())
             if posts.data and len(posts.data) >= 1:
                 return (False, f"Лимит: 1 {category} в день на пользователя (@{username or user_id})")
     except Exception as e:
@@ -467,13 +486,11 @@ async def check_duplicate_today(user_id: int, username: str, phone: str, text: s
 async def is_user_in_work(user_id: int) -> dict | None:
     try:
         now_msk = datetime.now(MSK)
-        result = supabase.table('moderation_queue').select('*')\
-            .eq('user_id', user_id)\
-            .eq('status', 'in_progress')\
-            .gt('expires_at', now_msk.isoformat())\
-            .order('created_at', desc=True)\
-            .limit(1)\
-            .execute()
+        result = await db(lambda: supabase.table('moderation_queue').select('*')
+                          .eq('user_id', user_id)
+                          .eq('status', 'in_progress')
+                          .gt('expires_at', now_msk.isoformat())
+                          .order('created_at', desc=True).limit(1).execute())
         if result.data:
             return result.data[0]
     except Exception as e:
@@ -486,12 +503,12 @@ async def add_to_moderation_queue(user_id: int, username: str | None, admin_id: 
                                    category: str, reason: str):
     try:
         expires_at = datetime.now(MSK) + timedelta(hours=WORK_LOCK_HOURS)
-        supabase.table('moderation_queue').insert({
+        await db(lambda: supabase.table('moderation_queue').insert({
             'user_id': user_id, 'username': username, 'admin_id': admin_id,
             'chat_id': chat_id, 'message_id': message_id,
             'category': category, 'reason': reason,
             'status': 'in_progress', 'expires_at': expires_at.isoformat()
-        }).execute()
+        }).execute())
     except Exception as e:
         print(f"❌ Ошибка добавления в moderation_queue: {e}")
 
@@ -499,10 +516,8 @@ async def add_to_moderation_queue(user_id: int, username: str | None, admin_id: 
 async def cleanup_expired_queue():
     try:
         now_msk = datetime.now(MSK)
-        supabase.table('moderation_queue').update({'status': 'expired'})\
-            .eq('status', 'in_progress')\
-            .lt('expires_at', now_msk.isoformat())\
-            .execute()
+        await db(lambda: supabase.table('moderation_queue').update({'status': 'expired'})
+                 .eq('status', 'in_progress').lt('expires_at', now_msk.isoformat()).execute())
     except Exception as e:
         print(f"❌ Ошибка очистки очереди: {e}")
 
@@ -544,19 +559,19 @@ async def save_post_to_db(message, forwarded, user_id, username, phone, text,
         if not val:
             continue
         try:
-            supabase.table('published_posts').select(col).limit(1).execute()
+            await db(lambda c=col: supabase.table('published_posts').select(c).limit(1).execute())
             post_data[col] = val
         except Exception:
             pass
     try:
-        supabase.table('published_posts').insert(post_data).execute()
+        await db(lambda: supabase.table('published_posts').insert(post_data).execute())
         print("✅ Сохранено в БД")
     except Exception as e:
         print(f"❌ Ошибка сохранения в БД: {e}")
         try:
             for col in ['media_type', 'file_id', 'image_hash']:
                 post_data.pop(col, None)
-            supabase.table('published_posts').insert(post_data).execute()
+            await db(lambda: supabase.table('published_posts').insert(post_data).execute())
         except Exception as e2:
             print(f"❌ Повторная ошибка сохранения: {e2}")
 
@@ -651,13 +666,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     username = user.username
     first_name = user.first_name or "друг"
 
-     # 🌙 Ночной режим: с 23:46 до 07:07 бот молчит
+    # 🌙 Ночной режим: с 23:46 до 07:07 бот молчит
     if not is_working_hours():
         print(f"🌙 [НОЧЬ] Сообщение в нерабочее время — игнорируется")
         return
 
     # 🚫 БАН: карточка админу с пометкой, в канал НЕ публикуется
-    if user_id != ADMIN_USER_ID and is_user_banned(user_id):
+    if user_id != ADMIN_USER_ID and await is_user_banned(user_id):
         print(f"🚫 [БАН] @{username or user_id} забанен — карточка админу с пометкой")
         try:
             fwd = await context.bot.forward_message(chat_id=ADMIN_USER_ID, from_chat_id=chat_id, message_id=message.message_id)
@@ -791,7 +806,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_album(chat_id, messages, user_id, username, context):
     if not messages:
         return
-        # 🌙 Ночной режим
+
+    # 🌙 Ночной режим
     if not is_working_hours():
         print(f"🌙 [НОЧЬ] Альбом в нерабочее время — игнорируется")
         return
@@ -808,7 +824,7 @@ async def handle_album(chat_id, messages, user_id, username, context):
             combined_text += text + "\n"
     print(f"✅ Альбом собран: {len(all_media)} медиа, текст: {len(combined_text)} симв.")
 
-    if user_id != ADMIN_USER_ID and is_user_banned(user_id):
+    if user_id != ADMIN_USER_ID and await is_user_banned(user_id):
         print(f"🚫 [БАН] @{username or user_id} забанен — альбом только карточкой админу")
         try:
             fwd = await context.bot.forward_message(chat_id=ADMIN_USER_ID, from_chat_id=chat_id, message_id=first_msg.message_id)
@@ -875,9 +891,14 @@ async def handle_album(chat_id, messages, user_id, username, context):
     has_force_media = any(mt in FORCE_REVIEW_MEDIA for mt, _ in all_media)
     if has_force_media:
         print(f"🎬 В альбоме есть видео/GIF — принудительно на ручную проверку")
-    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE and not has_force_media
-    if has_force_media and category in ['SERVICE', 'SEARCH']:
-        reason = f"🎬 Медиа: видео/GIF в альбоме — всегда ручная проверка. ИИ: {reason}"
+
+    vision_failed = bool(classification.get('vision_failed')) and any(mt in ('photo', 'video', 'animation', 'video_note') for mt, _ in all_media)
+    if vision_failed:
+        print(f"⚠️ Vision API упали — альбом не проанализирован, только ручная проверка")
+
+    auto_publish = category in ['SERVICE', 'SEARCH'] and confidence >= AUTO_PUBLISH_CONFIDENCE and not has_force_media and not vision_failed
+    if (has_force_media or vision_failed) and category in ['SERVICE', 'SEARCH']:
+        reason = f"⚠️ Медиа без анализа Vision (API упали) или видео/GIF — только ручная проверка. ИИ: {reason}"
 
     if auto_publish:
         try:
@@ -1087,11 +1108,12 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             if album_data:
                 example_text = album_data.get('text', '')
         try:
-            supabase.table('training_examples').insert({
+            await db(lambda: supabase.table('training_examples').insert({
                 'category': cat,
                 'example_text': (example_text or '[фото без текста]')[:500],
                 'admin_id': query.from_user.id if query.from_user else 0,
-            }).execute()
+            }).execute())
+            await refresh_training_examples()
             print(f"🎓 Обучение: пример сохранён как {cat}")
             await query.answer(f"🎓 Запомнил: это {cat}. Примеры попадают в промпт ИИ.", show_alert=True)
         except Exception as e:
@@ -1193,11 +1215,9 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await context.bot.forward_message(chat_id=TARGET_CHANNEL_ID, from_chat_id=chat_id, message_id=msg_id)
             if cached:
                 try:
-                    supabase.table('published_posts').update({'post_type': cached.get('category', 'SERVICE')})\
-                        .eq('user_id', cached['user_id'])\
-                        .eq('post_text', cached['text'])\
-                        .eq('post_type', 'PENDING')\
-                        .execute()
+                    await db(lambda c=cached: supabase.table('published_posts').update({'post_type': c.get('category', 'SERVICE')})
+                             .eq('user_id', c['user_id']).eq('post_text', c['text'])
+                             .eq('post_type', 'PENDING').execute())
                 except Exception as db_err:
                     print(f"⚠️ Ошибка обновления БД: {db_err}")
             await query.edit_message_text("✅ <b>Одобрено и опубликовано в канале!</b>", parse_mode="HTML")
@@ -1216,11 +1236,9 @@ async def admin_review_callback(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             if cached:
                 try:
-                    supabase.table('published_posts').delete()\
-                        .eq('user_id', cached['user_id'])\
-                        .eq('post_text', cached['text'])\
-                        .eq('post_type', 'PENDING')\
-                        .execute()
+                    await db(lambda c=cached: supabase.table('published_posts').delete()
+                             .eq('user_id', c['user_id']).eq('post_text', c['text'])
+                             .eq('post_type', 'PENDING').execute())
                 except Exception as db_err:
                     print(f"⚠️ Ошибка удаления PENDING: {db_err}")
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
@@ -1261,9 +1279,8 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     if message.chat_id == TARGET_CHANNEL_ID:
         return
-        # 🌙 Ночной режим: не удаляем и не обрабатываем ночные посты
+    # 🌙 Ночной режим: не удаляем и не обрабатываем ночные посты
     if not is_working_hours():
-        print(f"🌙 [НОЧЬ] Сообщение в нерабочее время — игнорируется")
         return
     forward_origin = getattr(message, 'forward_origin', None)
     if not forward_origin:
@@ -1285,7 +1302,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     # 🚫 Пост забаненного удаляется из канала
-    if is_user_banned(user_id):
+    if await is_user_banned(user_id):
         try:
             await message.delete()
             print(f"🚫 [БАН] Пост забаненного @{username or user_id} удалён из канала")
@@ -1399,8 +1416,8 @@ async def banlist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
     try:
-        r = supabase.table('banned_users').select('user_id, username, reason, created_at')\
-            .order('created_at', desc=True).limit(50).execute()
+        r = await db(lambda: supabase.table('banned_users').select('user_id, username, reason, created_at')
+                     .order('created_at', desc=True).limit(50).execute())
         if not r.data:
             await update.message.reply_text("📭 Бан-лист пуст.")
             return
@@ -1419,10 +1436,10 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         now_msk = datetime.now(MSK)
-        result = supabase.table('moderation_queue').select('*')\
-            .eq('status', 'in_progress')\
-            .gt('expires_at', now_msk.isoformat())\
-            .order('created_at', desc=True).limit(20).execute()
+        result = await db(lambda: supabase.table('moderation_queue').select('*')
+                          .eq('status', 'in_progress')
+                          .gt('expires_at', now_msk.isoformat())
+                          .order('created_at', desc=True).limit(20).execute())
         if not result.data:
             await update.message.reply_text("📭 Нет активных объявлений в работе.")
             return
@@ -1445,14 +1462,14 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         now_msk = datetime.now(MSK)
         today_start = MSK.localize(datetime.combine(now_msk.date(), datetime.min.time()))
-        total = supabase.table('published_posts').select('id', count='exact').execute()
-        today_posts = supabase.table('published_posts').select('id', count='exact')\
-            .gte('published_at', today_start.isoformat())\
-            .lte('published_at', now_msk.isoformat()).execute()
-        in_progress = supabase.table('moderation_queue').select('id', count='exact')\
-            .eq('status', 'in_progress')\
-            .gt('expires_at', now_msk.isoformat()).execute()
-        banned = supabase.table('banned_users').select('id', count='exact').execute()
+        total = await db(lambda: supabase.table('published_posts').select('id', count='exact').execute())
+        today_posts = await db(lambda: supabase.table('published_posts').select('id', count='exact')
+                               .gte('published_at', today_start.isoformat())
+                               .lte('published_at', now_msk.isoformat()).execute())
+        in_progress = await db(lambda: supabase.table('moderation_queue').select('id', count='exact')
+                               .eq('status', 'in_progress')
+                               .gt('expires_at', now_msk.isoformat()).execute())
+        banned = await db(lambda: supabase.table('banned_users').select('id', count='exact').execute())
         await update.message.reply_text(
             f"📊 <b>Статистика:</b>\n\n"
             f"Всего постов: {getattr(total, 'count', 0) or 0}\n"
@@ -1463,6 +1480,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         await update.message.reply_text(f"❌ Ошибка: {e}")
+
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or update.effective_user.id != ADMIN_USER_ID:
@@ -1484,10 +1502,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML"
     )
 
+
 # === ЗАПУСК ===
 
 async def post_init(application):
-    # ✅ Регистрируем меню команд в Telegram (иначе меню не обновится)
+    # ✅ Регистрируем меню команд в Telegram
     try:
         await application.bot.set_my_commands([
             ("start", "Приветствие"),
@@ -1509,12 +1528,26 @@ async def post_init(application):
 
 
 async def cleanup_job(context):
+    print("🧹 Почасовая очистка: начало")
     await cleanup_expired_queue()
     cleanup_stale_albums()
+    print("🧹 Почасовая очистка: завершено")
+
+
+async def heartbeat_job(context):
+    print(f"💓 Сердцебиение: бот жив, event loop свободен ({datetime.now(MSK).strftime('%d %H:%M:%S')})")
+
+
+async def train_refresh_job(context):
+    await refresh_training_examples()
 
 
 def main():
-    application = Application.builder().token(BOT_TOKEN).post_init(post_init).concurrent_updates(True).build()
+    application = Application.builder()\
+        .token(BOT_TOKEN)\
+        .post_init(post_init)\
+        .concurrent_updates(True)\
+        .build()
 
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("learn", learn_command))
@@ -1543,7 +1576,12 @@ def main():
             lambda ctx: notify_schedule_change(ctx.bot, ADMIN_USER_ID, False),
             time=dt_time(hour=23, minute=46)
         )
+        # Почасовая очистка
         application.job_queue.run_repeating(cleanup_job, interval=3600, first=10)
+        # Heartbeat каждые 5 минут (для диагностики)
+        application.job_queue.run_repeating(heartbeat_job, interval=300, first=60)
+        # Обновление кэша примеров обучения каждые 10 минут
+        application.job_queue.run_repeating(train_refresh_job, interval=600, first=15)
 
     print("✅ Бот готов к работе. Запускаю webhook...")
     print(f"📥 SOURCE_CHAT_ID (группа): {SOURCE_CHAT_ID}")

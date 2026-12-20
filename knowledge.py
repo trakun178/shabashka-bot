@@ -5,17 +5,13 @@ from datetime import datetime, timedelta, timezone
 from supabase import create_client  # type: ignore
 from groq import Groq
 
-# ✅ or "" убирает предупреждение "str | None нельзя присвоить str"
 supabase = create_client(
     os.getenv("SUPABASE_URL") or "",
     os.getenv("SUPABASE_KEY") or ""
 )
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
-# ============================================================
-# ✅ МОДЕЛИ GROQ: пробуем по очереди, если модель отключена (404)
-# (тот же список, что и в classifier.py)
-# ============================================================
+# ✅ Модели Groq с автоперебором (отключённые пропускаются)
 GROQ_MODELS = [
     "meta-llama/llama-4-scout-17b-16e-instruct",
     "openai/gpt-oss-120b",
@@ -24,13 +20,12 @@ GROQ_MODELS = [
     "llama-3.3-70b-versatile",
 ]
 
-# Кэш базы знаний в памяти (10 минут), чтобы не дёргать БД на каждую классификацию
 _knowledge_cache = {}
-KNOWLEDGE_TTL = 600
+KNOWLEDGE_TTL = 600  # 10 минут
 
 
 # ============================================================
-# 🔌 СИНХРОННЫЕ ОБЁРТКИ ДЛЯ SUPABASE (вызываются через asyncio.to_thread,
+# 🔌 СИНХРОННЫЕ ОБЁРТКИ для Supabase (вызываются через asyncio.to_thread,
 # чтобы не блокировать event loop бота)
 # ============================================================
 
@@ -96,7 +91,7 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
     """
     raw_info = ""
 
-    # 1+2. ✅ Описание и закреп — ОДНИМ вызовом get_chat
+    # 1+2. Описание и закреп — ОДНИМ вызовом get_chat
     try:
         chat = await bot.get_chat(chat_id)
         if chat.description:
@@ -106,7 +101,7 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
     except Exception as e:
         print(f"Не удалось получить информацию о чате: {e}")
 
-    # 3. История сообщений за последние 3 дня из нашей БД (UTC)
+    # 3. История сообщений за последние 3 дня из нашей БД (в отдельном потоке)
     three_days_ago = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
     try:
         history = await asyncio.to_thread(_db_fetch_history, chat_id, three_days_ago)
@@ -132,13 +127,12 @@ async def learn_channel_knowledge(bot, chat_id: int) -> str:
 
 Ответь только сжатой сводкой, без лишних слов.
 """
-
     summary = await asyncio.to_thread(_groq_summary, summary_prompt)
     if not summary:
         print("⚠️ ИИ недоступен — сохраняю сырую информацию (fallback)")
         summary = raw_info[:1000]
 
-    # Сохраняем в БД и обновляем кэш
+    # Сохраняем в БД и обновляем кэш (в отдельном потоке)
     try:
         await asyncio.to_thread(_db_save_knowledge, chat_id, summary)
         _knowledge_cache[chat_id] = (time.time(), summary)

@@ -33,7 +33,7 @@ GROQ_MODELS = [
     "llama-3.3-70b-versatile",
 ]
 
-# ✅ Ссылки: всё КРОМЕ @username = COMMERCIAL (Viber/WhatsApp/Telegram — НЕ ссылки)
+# ✅ Ссылки: всё КРОМЕ @username = COMMERCIAL
 URL_PATTERN = re.compile(
     r'(https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|tg://\S+)',
     re.IGNORECASE
@@ -43,7 +43,7 @@ DOMAIN_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# ✅ Магазины/продажа товаров/финансовые схемы
+# ✅ Магазины / продажа товаров / финансовые схемы / топливо / реклама / ритуалка
 COMMERCIAL_PHRASES = [
     "обналич", "обнал", "помогу заработать", "помогу с заработ",
     "дам денег", "дам в долг", "вывод денег",
@@ -53,16 +53,17 @@ COMMERCIAL_PHRASES = [
     "оптом и в розницу", "розница и опт", "наш магазин",
     "каталог", "прайс на товары", "доставка товара",
     "выкуп авто", "автовыкуп",
-    # ✅ ТОПЛИВО / ПОСТАВКИ
+    # ТОПЛИВО / ПОСТАВКИ
     "поставки бензина", "поставки дизельного", "поставки топлива",
     "поставки нефтепродуктов", "бензин оптом", "дизтопливо оптом",
     "солярка оптом", "топливо оптом", "поставка бензина", "поставка топлива",
-    # ✅ РЕКЛАМА / ПРОДВИЖЕНИЕ
+    # РЕКЛАМА / ПРОДВИЖЕНИЕ
     "сделаю рекламу", "реклама в соцсетях", "реклама в социальных сетях",
     "размещу рекламу", "распространю рекламу", "помогу с рекламой",
     "настрою рекламу", "таргетированная реклама", "продвижение в соцсетях",
     "продвижение в социальных", "сделаю продвижение", "продвижение товаров",
     "реклама вашего товара", "реклама вашего канала",
+    # ПАССАЖИРСКИЕ / ПРОКАТ / РИТУАЛЬНЫЕ / БЬЮТИ
     "пассажирские перевозки", "перевозка людей", "подвезу людей",
     "авто напрокат", "аренда авто", "прокат авто",
     "ритуальные услуги", "наращивание ресниц", "коррекция бровей",
@@ -94,15 +95,15 @@ COMMERCIAL_WORDS_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# ✅ Услуги тематики канала
+# ✅ Услуги тематики канала (БЕЗ бьюти — они в COMMERCIAL)
 SERVICE_KEYWORDS = [
     "услуг", "ремонт", "мастер", "бригада", "разнорабоч", "подработк",
     "грузоперевоз", "перевозк", "грузчик", "монтаж", "демонтаж", "уборка",
     "сантехник", "электрик", "штукатур", "плиточник", "сварщик", "кровл",
     "фасад", "бетон", "кладк", "стяжк", "шпаклев", "поклейк", "натяжн",
     "бурени", "вывоз", "копка", "колю", "распиловк", "спил", "обрезк",
-    "репетитор", "кладу", "делаю", "выполняю", "предлагаю", "занимаюсь", "работаю",
-    "установк", "устанав"
+    "репетитор", "кладу", "делаю", "выполняю", "предлагаю", "занимаюсь",
+    "работаю", "установк", "устанав"
 ]
 
 SEARCH_KEYWORDS = ["ищу", "требуется", "нужен", "нужна", "найму", "ваканс"]
@@ -117,22 +118,35 @@ HAMMING_MAX = 8
 
 # ============================================================
 # 🎓 ОБУЧЕНИЕ: примеры, размеченные админом кнопками (few-shot)
+# Кэш обновляется фоновой задачей раз в 10 минут (без блокировки loop)
 # ============================================================
 
+_TRAIN_CACHE = {"text": ""}
+
+
 def fetch_training_examples(limit: int = 8) -> str:
+    """БЕЗ сети: отдаёт кэш (обновляется refresh_training_examples)."""
+    return _TRAIN_CACHE["text"]
+
+
+async def refresh_training_examples():
+    """Фоновое обновление кэша примеров обучения."""
     try:
-        rows = supabase.table("training_examples").select("example_text, category")\
-            .order("created_at", desc=True).limit(limit).execute()
-        if not rows.data:
-            return ""
-        lines = [
-            f'- "{(r.get("example_text") or "")[:100].replace(chr(10), " ")}" → {r["category"]}'
-            for r in rows.data
-        ]
-        return "\n".join(lines)
+        rows = await asyncio.to_thread(
+            lambda: supabase.table("training_examples")
+            .select("example_text, category")
+            .order("created_at", desc=True).limit(8).execute()
+        )
+        if rows.data:
+            lines = [
+                f'- "{(r.get("example_text") or "")[:100].replace(chr(10), " ")}" → {r["category"]}'
+                for r in rows.data
+            ]
+            _TRAIN_CACHE["text"] = "\n".join(lines)
+        else:
+            _TRAIN_CACHE["text"] = ""
     except Exception as e:
-        print(f"⚠️ Не удалось получить примеры обучения: {e}")
-        return ""
+        print(f"⚠️ Не удалось обновить примеры обучения: {e}")
 
 
 async def _notify_admin(bot, text: str):
@@ -219,7 +233,7 @@ def perceptual_hash(img_bytes: bytes) -> str | None:
     try:
         img = Image.open(io.BytesIO(img_bytes)).convert('L')
         img = img.resize((9, 8), _RESAMPLE)
-        px = img.tobytes()  # 72 байта = 72 пикселя для режима 'L'
+        px = img.tobytes()
         bits = []
         for r in range(8):
             for c in range(8):
@@ -263,9 +277,9 @@ def _build_vision_prompt(knowledge: str, message_text: str) -> str:
 - COMMERCIAL: всё остальное.
 
 КРИТИЧЕСКИ ВАЖНО (= COMMERCIAL):
-- ВОПРОСЫ о публикации/условиях/цене размещения ("какие условия", "чтоб опубликовали", "сколько стоит размещение") = COMMERCIAL. Это НЕ услуга!
-- МАГАЗИНЫ И ПРОДАЖА ТОВАРОВ: двери/окна/мебель/материалы как товар, "большой выбор", "ассортимент", "в наличии", "каталог", "консультация и подбор товара" = COMMERCIAL, даже с телефоном.
-- Офф-топ и бьюти/бытовые услуги: маникюр, педикюр, ногти, ресницы, брови, тату/микроблейдинг, парикмахер, стилист, косметолог, массаж, депиляция, ритуальные услуги, пассажирские перевозки и автоуслуги, фото/видеосъёмка, ведущие, торты/еда, животные.
+- ВОПРОСЫ о публикации/условиях/цене размещения ("какие условия", "чтоб опубликовали", "сколько стоит размещение") = COMMERCIAL.
+- МАГАЗИНЫ И ПРОДАЖА ТОВАРОВ: двери/окна/мебель/материалы как товар, "большой выбор", "ассортимент", "в наличии", "каталог".
+- Офф-топ и бьюти/бытовые услуги: маникюр, педикюр, ногти, ресницы, брови, тату, парикмахер, стилист, косметолог, массаж, депиляция, ритуальные услуги, пассажирские перевозки и автоуслуги, фото/видеосъёмка, ведущие, торты/еда, животные.
 - Видео, шортс и GIF никогда не публикуются автоматически — только ручная проверка.
 - Финансы: обналичка, "помогу заработать", "дам денег", кредиты, займы, крипта.
 - Ссылки (http, www, t.me), реклама других каналов, мемы, болтовня.
@@ -297,7 +311,7 @@ def _parse_json_response(text: str) -> dict | None:
         text = text[:-3]
     text = text.strip()
 
-    # ✅ Попытки восстановить обрезанный JSON
+    # Попытки восстановить обрезанный JSON
     for attempt_text in [text, text + '"', text + '"}', text + '"}}', text + '}}']:
         try:
             parsed = json.loads(attempt_text)
@@ -573,7 +587,7 @@ async def _classify_with_groq_text(message_text: str, chat_id: int, bot=None) ->
 - COMMERCIAL: всё остальное.
 
 КРИТИЧЕСКИ ВАЖНО (= COMMERCIAL):
-- ВОПРОСЫ о публикации/условиях/цене размещения ("какие условия", "чтоб опубликовали", "сколько стоит размещение") = COMMERCIAL.
+- ВОПРОСЫ о публикации/условиях/цене размещения.
 - МАГАЗИНЫ/ТОВАРЫ: двери, окна, мебель, материалы; "большой выбор", "ассортимент", "в наличии", "каталог".
 - Офф-топ и бьюти/бытовые услуги: маникюр, педикюр, ногти, ресницы, брови, тату/микроблейдинг, парикмахер, стилист, косметолог, массаж, депиляция, ритуальные услуги, пассажирские перевозки и автоуслуги, фото/видеосъёмка, ведущие, торты/еда, животные.
 - Видео, шортс и GIF никогда не публикуются автоматически — только ручная проверка.
@@ -656,24 +670,27 @@ async def _classify_image(message_text: str, images: list, chat_id: int, bot=Non
 
 
 async def classify_message(message_text: str, chat_id: int, bot=None, file_id: str | None = None) -> dict:
-    vision_failed = False
-    """Порядок: ссылки → коммерция → быстрые услуги → Vision → Groq текст."""
+    vision_failed = False  # ✅ ПЕРВАЯ СТРОКА — защита от UnboundLocalError
+
+    # 1. Ссылки
     links = _check_links(message_text)
     if links:
         print(f"🔗 {links['reason']}")
         return links
 
+    # 2. Коммерция
     commercial = _check_commercial(message_text)
     if commercial:
         print(f"💰 {commercial['reason']}")
         return commercial
 
+    # 3. Быстрые услуги
     quick = _quick_service_check(message_text)
     if quick:
         print(f"⚡ {quick['reason']}")
         return quick
-    
 
+    # 4. Vision (если есть фото)
     if file_id and bot:
         print(f"📷 Есть фото (file_id={file_id[:20]}...), пробуем Vision API")
         img_bytes = await _download_file(file_id, bot)
@@ -682,37 +699,43 @@ async def classify_message(message_text: str, chat_id: int, bot=None, file_id: s
             result = await _classify_image(message_text, [compressed], chat_id, bot=bot)
             if result:
                 return result
-            vision_failed = True  # ✅ Vision не ответил
+            vision_failed = True
             print("⚠️ Vision API не ответил, используем текст")
         else:
             vision_failed = True
             print("❌ Не удалось скачать фото, используем текст")
             await _notify_admin(bot, "⚠️ <b>Не удалось скачать фото</b> — классификация по тексту")
 
+    # 5. Groq текст
     text = message_text or "(фото без текста)"
     res = await _classify_with_groq_text(text, chat_id, bot=bot)
     if vision_failed:
         res["vision_failed"] = True  # ✅ метка для main.py: фото не проанализировано
     return res
 
+
 async def classify_album(combined_text: str, messages: list, chat_id: int, bot) -> dict:
-    vision_failed = False
-    """Классификация альбома: те же проверки + 1 фото через Vision."""
+    vision_failed = False  # ✅ ПЕРВАЯ СТРОКА — защита от UnboundLocalError
+
+    # 1. Ссылки
     links = _check_links(combined_text)
     if links:
         print(f"🔗 (альбом) {links['reason']}")
         return links
 
+    # 2. Коммерция
     commercial = _check_commercial(combined_text)
     if commercial:
         print(f"💰 (альбом) {commercial['reason']}")
         return commercial
 
+    # 3. Быстрые услуги
     quick = _quick_service_check(combined_text)
     if quick:
         print(f"⚡ (альбом) {quick['reason']}")
         return quick
-    
+
+    # 4. Vision для первого фото альбома
     if bot:
         for msg in messages:
             photo = getattr(msg, 'photo', None)
@@ -732,6 +755,7 @@ async def classify_album(combined_text: str, messages: list, chat_id: int, bot) 
                     print("❌ Не удалось скачать фото из альбома")
                 break
 
+    # 5. Groq текст
     text = combined_text or "(фото без текста)"
     res = await _classify_with_groq_text(text, chat_id, bot=bot)
     if vision_failed:
