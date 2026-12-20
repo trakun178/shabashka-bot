@@ -22,6 +22,13 @@ from schedule import is_working_hours, notify_schedule_change, MOSCOW_TZ
 
 load_dotenv()
 
+import sys
+try:
+    sys.stdout.reconfigure(line_buffering=True)   # type: ignore
+    sys.stderr.reconfigure(line_buffering=True)   # type: ignore
+except Exception:
+    pass
+
 # === ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ ===
 BOT_TOKEN = os.getenv('BOT_TOKEN') or ''
 SUPABASE_URL = os.getenv('SUPABASE_URL') or ''
